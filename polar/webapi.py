@@ -134,6 +134,8 @@ def perform(polar: Polar, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         return new_task(polar, body)
     if str(body.get("action") or "").startswith("cal_"):
         return calendar_action(body)
+    if body.get("action") == "go_all_b":
+        return go_all_b(polar, body)
     rid, action = body.get("id"), body.get("action")
     if not isinstance(rid, str) or not isinstance(action, str):
         return 400, {"ok": False, "error": "Faltan id y action."}
@@ -208,6 +210,49 @@ def allowed() -> Tuple[str, ...]:
 def is_prod_op(req: Dict[str, Any]) -> bool:
     """A production step of prod-op: the Go approves a production write."""
     return req["kind"] == "decision" and (req.get("requester") or "").startswith("prod-op ")
+
+
+B_TITLE = "Producción (B):"  # prod-op puts this title on a lane B step; a caller cannot change it
+MAX_GROUP = 20
+
+
+def is_lane_b(req: Dict[str, Any]) -> bool:
+    """An open lane B step of prod-op (a change that is easy to undo) with exactly the options go and no."""
+    return (is_prod_op(req) and req["status"] == "shown" and (req.get("title") or "").startswith(B_TITLE)
+            and [o["key"] for o in req["options"]] == ["go", "no"])
+
+
+def lane_b_cards(polar: Polar) -> list:
+    """The open lane B steps, oldest first."""
+    rows = polar.conn.execute(
+        "SELECT id FROM requests WHERE status='shown' AND kind='decision' AND requester LIKE 'prod-op %'"
+        " ORDER BY created_at, rowid").fetchall()
+    out = [db.get(polar.conn, r["id"]) for r in rows]
+    return [r for r in out if r and is_lane_b(r)]
+
+
+def go_all_b(polar: Polar, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """One Go for the lane B steps the owner saw. `ids` is the list on his screen: a step that came later, or one
+    that is not lane B, does not get a Go. Each Go is the same core call as the Go of one card."""
+    try:
+        _gate("prod", "El Go de un paso de producción")
+    except ActionError as exc:
+        return exc.code, {"ok": False, "error": exc.error}
+    ids = body.get("ids")
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_GROUP
+            or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids)):
+        return 400, {"ok": False, "error": "Faltan las tarjetas (de 1 a %d)." % MAX_GROUP}
+    open_b = {r["id"] for r in lane_b_cards(polar)}
+    done, skipped = [], []
+    for rid in ids:
+        if rid not in open_b:
+            skipped.append(rid)
+            continue
+        polar.on_choose(polar.owner_id, rid, "go", src=SRC)
+        (done if _status(polar, rid) == "chosen" else skipped).append(rid)
+    if not done:
+        return 409, {"ok": False, "error": "Ninguna tarjeta B sigue abierta.", "done": done, "skipped": skipped}
+    return 200, {"ok": True, "done": done, "skipped": skipped}
 
 
 def _gate(name: str, what: str) -> None:
