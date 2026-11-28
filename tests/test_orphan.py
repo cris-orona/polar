@@ -185,3 +185,13 @@ def test_no_triage_mode_queues_the_task(polar, conn, bot, monkeypatch):
     shown(polar, rid)
     revise(polar, rid, "hazlo")
     assert polar.tasks.rows("task")[0]["status"] == "queued"
+
+
+def test_router_card_names_no_session_so_changes_start_a_task(monkeypatch, capsys, tmp_path):
+    from polar import cli
+    monkeypatch.setenv("POLAR_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ROUTER_TICK", "1")
+    monkeypatch.setenv("POLAR_SESSION_ID", SID)  # the router run has a session id, but nobody can wake it
+    assert cli.main(["ask", "reply", "--title", "T", "--text", "hola", "--channel", "C1"]) == 0
+    req = db.connect().execute("SELECT requester FROM requests").fetchone()
+    assert req["requester"] == cli.ROUTER_REQUESTER and not has_session(req["requester"])

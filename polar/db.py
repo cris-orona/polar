@@ -334,6 +334,29 @@ def asks_nothing(nxt: Any, revisar: Any, resume: Any, files: Any) -> bool:
     return not (nxt or revisar or resume or files)
 
 
+def owes_answer(conn: sqlite3.Connection, requester: Optional[str]) -> bool:
+    """True when the requester is the session of an owner task (a task the owner asked). Env POLAR_OWNER_ANSWER:
+    «every» (default) keeps every report of it visible; «first» only while it has no visible report yet. Matches «<sid> task-<id>»
+    by the task id, else a «<sid> <place>» by the task's session id."""
+    parts = (requester or "").split()
+    if not parts:
+        return False
+    tid = re.search(r"task-([0-9a-f]+)$", parts[-1])
+    task = conn.execute("SELECT id, created_at FROM tasks WHERE kind='task' AND id=?", (tid.group(1),)).fetchone() \
+        if tid else None
+    if not task:
+        task = conn.execute("SELECT id, created_at FROM tasks WHERE kind='task' AND session_id=? "
+                            "ORDER BY created_at DESC LIMIT 1", (parts[0],)).fetchone()
+    if not task:
+        return False
+    if os.environ.get("POLAR_OWNER_ANSWER", "every").strip().lower() != "first":
+        return True  # «every» (default): each report of an owner task's session stays visible
+    seen = conn.execute("SELECT 1 FROM requests WHERE kind='report' AND silent=0 AND created_at>=? "
+                        "AND (requester LIKE ? OR requester LIKE ?) LIMIT 1",
+                        (task["created_at"], "%task-" + task["id"], parts[0] + "%")).fetchone()
+    return not seen
+
+
 def check_report_evidence(text: str, requester: Optional[str], silent: bool) -> None:
     """Refuse a session report with no «what I checked» section. Scripts, the release desk and silent notices are
     exempt: they report machine facts, not work that a person must trust."""

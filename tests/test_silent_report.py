@@ -119,3 +119,32 @@ def test_report_with_a_file_stays_a_card(capsys, tmp_path):
     _run(tmp_path, "--file", str(att))
     req = db.get(db.connect(), json.loads(capsys.readouterr().out)["id"])
     assert req["silent"] == 0
+
+
+def _owner_task(conn, tid="ab12cd34", sid=SID):
+    conn.execute("INSERT INTO tasks (id, kind, status, title, text, session_id, created_at, updated_at) "
+                 "VALUES (?, 'task', 'running', 't', 't', ?, ?, ?)", (tid, sid, db.now_iso(), db.now_iso()))
+
+
+def test_first_report_of_an_owner_task_is_visible_then_silent(capsys, tmp_path, monkeypatch):
+    monkeypatch.setenv("POLAR_OWNER_ANSWER", "first")
+    _owner_task(db.connect())
+    who = "%s task-ab12cd34" % SID
+    _run(tmp_path, "--requester", who)
+    first = db.get(db.connect(), json.loads(capsys.readouterr().out)["id"])
+    assert first["silent"] == 0 and first["status"] == "pending"  # the answer the owner waits for
+    _run(tmp_path, "--requester", who)
+    second = db.get(db.connect(), json.loads(capsys.readouterr().out)["id"])
+    assert second["silent"] == 1  # he has an answer: a later report that asks nothing stays silent
+
+
+def test_report_of_a_session_with_no_owner_task_stays_silent(capsys, tmp_path):
+    _run(tmp_path, "--requester", "%s tmux1" % SID)
+    assert db.get(db.connect(), json.loads(capsys.readouterr().out)["id"])["silent"] == 1
+
+
+def test_every_report_of_an_owner_task_is_visible_by_default(capsys, tmp_path):
+    _owner_task(db.connect())
+    for _ in range(2):
+        _run(tmp_path, "--requester", "%s task-ab12cd34" % SID)
+        assert db.get(db.connect(), json.loads(capsys.readouterr().out)["id"])["silent"] == 0

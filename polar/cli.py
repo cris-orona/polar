@@ -434,6 +434,8 @@ def keep_file(path: str) -> str:
     return shutil.copy(path, os.path.join(folder, os.path.basename(path)))
 
 
+ROUTER_REQUESTER = "slack-router"  # a system name, not a session id: has_session() is false for it
+
 NO_SESSION = ('polar: this card names no session, so the owner\'s answer cannot come back. '
               'Pass --requester "<claude session id> <herdr pane or tmux name>", '
               'or a system name (for example --requester watchdog).')
@@ -499,7 +501,12 @@ def resolve_requester(given: str) -> str:
 def cmd_ask(args: argparse.Namespace) -> int:
     # An «Abrir agente» card keeps only a requester that the caller names: the router run that sends it ends at
     # once, so its own session id would name a session that nobody can wake.
-    if args.kind != "agent":
+    if os.environ.get("ROUTER_TICK") == "1" and args.kind != "agent" and (
+            not args.requester.strip() or args.requester.strip().startswith("unknown-session")):
+        # A card from the headless router run (router-tick sets ROUTER_TICK=1) names no session: that run ends at
+        # once and cannot be woken. Without a reader, «Pedir cambios» starts a task (orphan_card).
+        args.requester = ROUTER_REQUESTER
+    elif args.kind != "agent":
         args.requester = resolve_requester(args.requester)
     if not args.requester and args.kind != "agent":
         print(NO_SESSION, file=sys.stderr)
@@ -590,8 +597,11 @@ def cmd_report(args: argparse.Namespace) -> int:
     if args.silent and args.file:
         raise ValueError("--silent sends no DM, so there is no thread for --file; drop one of them")
     db.check_report_evidence(text, args.requester, args.silent)  # the evidence rule uses the flag the caller gave
-    if not args.silent and not args.card and db.asks_nothing(args.next, args.revisar, args.resume, args.file):
-        args.silent = True  # nothing for the owner to do: stored for the web UI reports list, no card, no DM, no push
+    if (not args.silent and not args.card and db.asks_nothing(args.next, args.revisar, args.resume, args.file)
+            and not db.owes_answer(db.connect(), args.requester)):
+        # Nothing for the owner to do: stored for the web UI reports list, no card, no DM, no push. The report of an
+        # owner task is his answer: it stays visible.
+        args.silent = True
     files = []
     for f in args.file:
         path = os.path.abspath(os.path.expanduser(f))

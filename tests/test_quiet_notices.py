@@ -125,7 +125,7 @@ def test_error_notice_still_posts(tk, bot, quiet):
 def test_brief_without_thread_has_no_thread_flag():
     out = fill_thread(BRIEF, "", id="x1", text="hola", channel="D1", session="s",
                       polar_bin="polar", where="a server", extra_rules="")
-    assert "--thread" not in out and "polar report --channel D1" in out
+    assert "--thread" not in out and "polar report --card --channel D1" in out
     out2 = fill_thread(BRIEF, "5.5", id="x1", text="hola", channel="D1", session="s",
                       polar_bin="polar", where="a server", extra_rules="")
     assert "--thread 5.5 --channel D1" in out2

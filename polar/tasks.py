@@ -179,7 +179,7 @@ FINAL = ("sent", "chosen", "discarded", "expired", "failed", "answered", "skippe
 ONLY_FILES = "Revisa los archivos adjuntos."
 OK_SUBTYPES = (None, "file_share")  # a message with a file comes as subtype file_share
 
-ANSWER_RULE = ("To answer the owner's question, use `polar report --thread {thread} --channel {channel} "
+ANSWER_RULE = ("To answer the owner's question, use `polar report --card --thread {thread} --channel {channel} "
                "--requester …` (he reads it in the thread and in Mando). `polar ask reply` is only for a "
                "message to ANOTHER person.")
 
@@ -247,7 +247,7 @@ BRIEF = (
     + ANSWER_RULE + " "
     "If a step needs the laptop (browser, a laptop-only MCP), hand it off: polar handoff --title T --text-file F --requester \"<your session id> <your tmux name>\"; the laptop session sends you the result. "
     "When you finish (or stop for good), send one report: polar report --title \"<qué quedó, en español>\" "
-    "--text-file <md> [--link \"PR=<url>\"] [--link \"Documento=<url>\"] [--file <pdf>] --requester <same as above>. "
+    "--text-file <md> --card [--link \"PR=<url>\"] [--link \"Documento=<url>\"] [--file <pdf>] --requester <same as above>. "
     "Body: 3 to 6 lines in Spanish: what you did, what is in staging or production, what is left and who has it. "
     "Put documents and artifacts as links (PR, Wiki, claude.ai artifact) or --file for a PDF; never only a local path."
 )
