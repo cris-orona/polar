@@ -224,6 +224,9 @@ def model_flag(text: str = "") -> str:
     m = open_model(task_model(text))
     return ("--model %s " % shlex.quote(m)) if m else ""
 
+
+RESUME_FLAG_RE = re.compile(r"--model ([A-Za-z0-9._:\[\]-]+)")
+
 # Path of the polar command inside a task session. POLAR_TASK_RULES adds your own rules to the brief (after «no browser»).
 POLAR_BIN = os.environ.get("POLAR_BIN") or "~/polar/bin/polar"
 
@@ -1533,8 +1536,11 @@ class Tasks:
         path_env = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin",
                                     "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
         extra = os.environ.get("POLAR_CLAUDE_ARGS", "--permission-mode auto")  # same mode as laptop sessions
+        wanted = task_model(t.get("text") or "")
+        started = open_model(wanted)  # one call: opus while the weekly Fable limit is used up
+        flag = ("--model %s " % shlex.quote(started)) if started else ""
         cmd = "env PATH=%s POLAR_TASK_ID=%s POLAR_SESSION_ID=%s %s %s %s--session-id %s \"$(cat %s)\"" % (
-            shlex.quote(path_env), t["id"], sid, shlex.quote(claude), extra, model_flag(t.get("text") or ""), sid,
+            shlex.quote(path_env), t["id"], sid, shlex.quote(claude), extra, flag, sid,
             shlex.quote(str(bfile)))
         rc, _ = self.tmux("new-session", "-d", "-s", name, "-c", str(work), cmd)
         if rc != 0:
@@ -1542,12 +1548,40 @@ class Tasks:
             self.say(t["channel"], t["thread_ts"], "⚠️ No pude abrir la sesión en %s." % SERVER_LABEL)
             return False
         self.update(t["id"], status="running", tmux=name, session_id=sid, started_at=db.now_iso())
+        self.register_model(sid, wanted, started)
         self.status_line(t["id"], "▶️ Abrí \"%s\" en %s (%s). En la laptop aparece como pestaña ☁️." % (
             t["title"], SERVER_LABEL, name))
         return True
 
+    def register_model(self, sid: str, wanted: str, started: str) -> None:
+        """Tell the bus the model of a session Polar started: `wanted` is the choice; `--ran` says the session
+        started on another model (Fable at its limit runs opus). Best effort: any failure is ignored."""
+        if not wanted:
+            return
+        args = [self.bus_bin(), "register", "--session", sid, "--model", wanted]
+        if started != wanted:
+            args += ["--ran", started]
+        try:
+            self.sh(args, BUS_QUICK_TIMEOUT)
+        except Exception:  # noqa: BLE001 - the launch must not fail on the bus
+            pass
+
+    def resume_model_flag(self, session_id: str) -> str:
+        """The --model flag of a resumed session. Env AGENT_TASK_MODEL set (also empty): as for a new task.
+        Else the model the bus saved for the session (`agent-bus resume-flag`). Anything else (old bus, timeout,
+        odd text): no flag, so the native resume keeps the model the session was saved on."""
+        if os.environ.get("AGENT_TASK_MODEL") is not None:
+            return model_flag()
+        try:
+            rc, out = self.sh([self.bus_bin(), "resume-flag", session_id], BUS_QUICK_TIMEOUT)
+        except Exception:  # noqa: BLE001
+            return ""
+        m = RESUME_FLAG_RE.fullmatch((out or "").strip()) if rc == 0 else None
+        return "--model %s " % shlex.quote(m.group(1)) if m else ""
+
     def resume_session(self, session_id: str) -> bool:
-        """Start `claude --resume <id>` in tmux `task-<first 8>`. Do nothing when that session lives."""
+        """Start `claude --resume <id>` in tmux `task-<first 8>`. Do nothing when that session lives.
+        The session keeps its saved model (see resume_model_flag)."""
         if not db.SESSION_ID_RE.match(session_id or ""):
             return False
         name = "task-" + session_id[:8]
@@ -1562,8 +1596,8 @@ class Tasks:
                                     "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
         extra = os.environ.get("POLAR_CLAUDE_ARGS", "--permission-mode auto")
         cmd = "env PATH=%s POLAR_SESSION_ID=%s %s %s %s--resume %s %s" % (
-            shlex.quote(path_env), shlex.quote(session_id), shlex.quote(claude), extra, model_flag(),
-            shlex.quote(session_id), shlex.quote(RESUME_PROMPT))
+            shlex.quote(path_env), shlex.quote(session_id), shlex.quote(claude), extra,
+            self.resume_model_flag(session_id), shlex.quote(session_id), shlex.quote(RESUME_PROMPT))
         rc, _ = self.tmux("new-session", "-d", "-s", name, "-c", str(work), cmd)
         return rc == 0
 

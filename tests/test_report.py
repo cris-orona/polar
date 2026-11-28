@@ -194,6 +194,8 @@ class Sh:
         self.calls.append(argv)
         if argv[1] == "list-sessions":
             return (0, "\n".join(self.live)) if self.live else (1, "")
+        if argv[1] == "resume-flag":
+            return getattr(self, "flag", (0, ""))
         return 0, ""
 
 
@@ -201,6 +203,7 @@ def test_resume_session_launch(conn, tmp_path, monkeypatch):
     monkeypatch.setenv("POLAR_WORK_DIR", str(tmp_path / "work"))
     monkeypatch.setenv("POLAR_CLAUDE_BIN", "/bin/claude")
     monkeypatch.setenv("POLAR_CLAUDE_JSON", str(tmp_path / "c.json"))
+    monkeypatch.delenv("AGENT_TASK_MODEL", raising=False)
     sh = Sh()
     assert Tasks(conn, None, OWNER, sh=sh).resume_session(SID)
     new = [c for c in sh.calls if c[1] == "new-session"][0]
@@ -211,6 +214,58 @@ def test_resume_session_launch(conn, tmp_path, monkeypatch):
     sh2 = Sh(live=["task-0b1c2d3e"])
     assert not Tasks(conn, None, OWNER, sh=sh2).resume_session(SID)
     assert not [c for c in sh2.calls if c[1] == "new-session"]
+
+
+def _resume_cmd(conn, tmp_path, monkeypatch, flag=None, env=None):
+    monkeypatch.setenv("POLAR_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("POLAR_CLAUDE_BIN", "/bin/claude")
+    monkeypatch.setenv("POLAR_CLAUDE_JSON", str(tmp_path / "c.json"))
+    if env is None:
+        monkeypatch.delenv("AGENT_TASK_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_TASK_MODEL", env)
+    sh = Sh()
+    if flag is not None:
+        sh.flag = flag
+    assert Tasks(conn, None, OWNER, sh=sh).resume_session(SID)
+    new = [c for c in sh.calls if c[1] == "new-session"][0]
+    return new[-1], sh
+
+
+def test_resume_keeps_bus_model(conn, tmp_path, monkeypatch):
+    cmd, sh = _resume_cmd(conn, tmp_path, monkeypatch, flag=(0, "--model claude-fable-5-2\n"))
+    assert "--model claude-fable-5-2 --resume " + SID in cmd
+    assert [c for c in sh.calls if c[1] == "resume-flag"][0][2] == SID
+
+
+@pytest.mark.parametrize("answer", [(1, ""), (0, ""), (0, "--model x; rm -rf /"), (0, "hola"), (1, "--model opus")])
+def test_resume_without_valid_flag_passes_no_model(conn, tmp_path, monkeypatch, answer):
+    cmd, _ = _resume_cmd(conn, tmp_path, monkeypatch, flag=answer)
+    assert "--model" not in cmd and "--resume " + SID in cmd
+
+
+def test_resume_bus_exception_passes_no_model(conn, tmp_path, monkeypatch):
+    class Boom(Sh):
+        def __call__(self, argv, timeout=15):
+            if argv[1] == "resume-flag":
+                raise OSError("no bus")
+            return super().__call__(argv, timeout)
+    monkeypatch.setenv("POLAR_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("POLAR_CLAUDE_BIN", "/bin/claude")
+    monkeypatch.setenv("POLAR_CLAUDE_JSON", str(tmp_path / "c.json"))
+    monkeypatch.delenv("AGENT_TASK_MODEL", raising=False)
+    sh = Boom()
+    assert Tasks(conn, None, OWNER, sh=sh).resume_session(SID)
+    assert "--model" not in [c for c in sh.calls if c[1] == "new-session"][0][-1]
+
+
+def test_resume_env_wins(conn, tmp_path, monkeypatch):
+    cmd, sh = _resume_cmd(conn, tmp_path, monkeypatch, flag=(0, "--model claude-fable-5-2"), env="opus")
+    assert "--model opus --resume " + SID in cmd
+    assert not [c for c in sh.calls if c[1] == "resume-flag"]
+    cmd, sh = _resume_cmd(conn, tmp_path, monkeypatch, flag=(0, "--model claude-fable-5-2"), env="")
+    assert "--model" not in cmd
+    assert not [c for c in sh.calls if c[1] == "resume-flag"]
 
 
 class ScopeErr(Exception):

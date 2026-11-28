@@ -764,3 +764,50 @@ def test_brief_extra_rules_and_server_name(monkeypatch):
     assert T._extra_rules() == "; use the tool X."
     monkeypatch.setenv("POLAR_TASK_RULES", "Use Y.")
     assert T._extra_rules() == ". Use Y."
+
+
+
+
+def _launch_registers(tk, sh, monkeypatch, text, full):
+    from polar import tasks as T
+    monkeypatch.delenv("AGENT_TASK_MODEL", raising=False)
+    monkeypatch.setenv("POLAR_MODEL_FULL_CMD", "model-full-tool")  # the check that says the Fable limit is used up
+    monkeypatch.setattr(T.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0 if full else 1})())
+    tk.on_message(msg(text))
+    tk.tick()
+    assert tk.rows("task")[0]["status"] == "running"
+    return sh.of("register")
+
+
+def test_launch_registers_model_with_ran(tk, sh, monkeypatch):
+    """A [fable] task at the Fable limit: the bus learns the wish (fable) and the real start (opus)."""
+    reg = _launch_registers(tk, sh, monkeypatch, "[fable] algo", full=True)
+    sid = tk.rows("task")[0]["session_id"]
+    assert [c[2:] for c in reg] == [["--session", sid, "--model", "fable", "--ran", "opus"]]
+    assert "--model opus " in sh.of("new-session")[0][-1]
+
+
+def test_launch_registers_plain_model(tk, sh, monkeypatch):
+    reg = _launch_registers(tk, sh, monkeypatch, "algo normal", full=False)
+    sid = tk.rows("task")[0]["session_id"]
+    assert [c[2:] for c in reg] == [["--session", sid, "--model", "opus"]]
+
+
+def test_launch_survives_bus_failure(tk, sh, monkeypatch):
+    orig = sh.__call__
+
+    def boom(argv, timeout=15):
+        if len(argv) > 1 and argv[1] == "register":
+            raise OSError("no bus")
+        return orig(argv, timeout)
+    tk.sh = boom
+    assert _launch_registers(tk, sh, monkeypatch, "algo", full=False) == []
+    assert tk.rows("task")[0]["status"] == "running"
+
+
+def test_launch_no_register_when_env_empty(tk, sh, monkeypatch):
+    from polar import tasks as T
+    monkeypatch.setenv("AGENT_TASK_MODEL", "")
+    tk.on_message(msg("algo"))
+    tk.tick()
+    assert tk.rows("task")[0]["status"] == "running" and sh.of("register") == []

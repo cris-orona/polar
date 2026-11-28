@@ -225,7 +225,7 @@ Polar only does not see DMs.
   takes the area of that session. `polar resume` and a handoff from a server session use the area of the Polar task
   that started the session (`work` when Polar did not start it). Every task that no triage answer reaches starts in
   `work`: the triage timeout, `POLAR_TRIAGE=0`, an «Abrir agente» card, a card with no session when triage is off.
-  A failed route keeps the area of the match. To add an area, add one row to `tasks.AREAS` and one choice to the CLI.
+  A failed route keeps the area of the match. A resumed session keeps its saved model: Polar asks `agent-bus resume-flag <session>` and passes that `--model` (no flag when the bus cannot answer; `AGENT_TASK_MODEL` still wins). A new session is recorded with `agent-bus register --model` (and `--ran` when Fable runs as opus). To add an area, add one row to `tasks.AREAS` and one choice to the CLI.
 - Status follows the bus: `follow_bus` (tick step, at most once each 60 s, one `agent-bus sessions --json --days 30`
   call) follows each session to its newest handoff or wake successor. Bus `closed` sets `done`; a `running` task
   whose session is `parked` sets `parked`; a `parked` task whose successor is live on the server in a `task-*` tmux
