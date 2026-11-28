@@ -158,6 +158,8 @@ def build_parser() -> argparse.ArgumentParser:
     rd_ = sub.add_parser("revise-digest", help="the owner's corrections of the last days; --start hands them to a task")
     rd_.add_argument("--days", type=int, default=7)
     rd_.add_argument("--start", action="store_true", help="start one owner task that proposes rules from them")
+    pe = sub.add_parser("product-edition", help="weekly product edition; --start hands it to one owner task")
+    pe.add_argument("--start", action="store_true", help="start the owner task that writes the edition")
     st = sub.add_parser("status")
     st.add_argument("id")
 
@@ -661,6 +663,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_ask(args)
         if args.cmd == "report":
             return cmd_report(args)
+        if args.cmd == "product-edition":
+            from polar import product_edition
+            out = product_edition.run(send=args.start)
+            if args.start:
+                _out(out)
+            else:
+                print(out["text"] + "\n\n" + out["context"], end="")
+            return 0
         if args.cmd == "revise-digest":
             from polar import revise_digest
             out = revise_digest.run(args.days, send=args.start)

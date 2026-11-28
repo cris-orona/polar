@@ -48,6 +48,12 @@ characters under it. Polar refuses it otherwise (exit 1, the reason in `error`).
 (`POLAR_WEB_PORT`): the session groups them and proposes 1–3 rules in one decision card. It starts nothing with fewer
 than 2 corrections. Run it from your own scheduler, for example one weekly job.
 
+`polar product-edition [--start]` prints (or, with `--start`, starts as one owner task) a weekly numbered edition.
+The task reads the last edition in `data/product-edition/`, the week's sources and the owner's corrections; with 2+
+corrections it also proposes rules. Settings: `POLAR_EDITION_NAME` (title, default «Producto») and
+`POLAR_EDITION_SOURCES` (where the session reads). Run it from your own weekly job instead of `revise-digest`, so
+Monday brings one card, not two.
+
 ### Next step and silent reports
 
 A report card has a «⏭️ Siguiente paso» button. One tap is the same as «Pedir cambios» with a fixed text that asks
