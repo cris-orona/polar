@@ -41,8 +41,25 @@ def slack_reminders() -> bool:
 
 REMINDER_MINUTES = (30, 60, 240)  # age of an open card at each reminder
 REMINDER_LATE_MIN = 10            # a reminder later than this shows the real age
-REMINDER_MAX_LINES = 15
+REMINDER_MAX_LINES = 8            # lines in the one reminder DM; the rest is «y N más»
 QUIET_FROM, QUIET_TO = 22, 8      # local hours: no reminder from 22:00 until 08:00
+
+
+def _env_num(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
+def owner_active_at() -> Optional[float]:
+    """Epoch seconds of the owner's last activity in the web UI: mtime of the presence file that the web UI touches
+    (POLAR_PRESENCE_FILE, default owner-active in the data dir). None when missing or unreadable."""
+    path = os.environ.get("POLAR_PRESENCE_FILE") or str(db.data_dir() / "owner-active")
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
 
 
 def _reminder_tz() -> Any:
@@ -587,10 +604,16 @@ class Polar:
                     self._back_off("reminders")
         msgs = keep
         sent = {k: v for k, v in sent.items() if k in open_ids}
-        save = lambda: db.set_meta(self.conn, "reminders", {"sent": sent, "msgs": msgs})  # noqa: E731
+        last_at = float(state.get("last_at") or 0)
+        save = lambda: db.set_meta(  # noqa: E731
+            self.conn, "reminders", {"sent": sent, "msgs": msgs, "last_at": last_at})
         local = now.astimezone(_reminder_tz())
         if not slack_reminders() or local.hour >= QUIET_FROM or local.hour < QUIET_TO:
             save()
+            return
+        active = owner_active_at()
+        if active is not None and now.timestamp() - active < _env_num("POLAR_PRESENCE_SECONDS", 150):
+            save()  # the owner is inside Mando now: no DM this tick
             return
         due = []  # (card, age in minutes, threshold)
         for c in cards:
@@ -600,10 +623,19 @@ class Polar:
                 continue
             age = (now - created).total_seconds() / 60
             hit = [t for t in REMINDER_MINUTES if age >= t and t > sent.get(c["id"], 0)]
+            if active is not None:
+                # A step that fell before his last active time: he may have seen the card inside. Skip it.
+                seen = [t for t in hit if (created + timedelta(minutes=t)).timestamp() <= active]
+                if seen:
+                    sent[c["id"]] = max(seen)
+                    hit = [t for t in hit if t not in seen]
             if hit:
                 due.append((c, age, max(hit)))
         if not due:
             save()
+            return
+        if now.timestamp() - last_at < _env_num("POLAR_REMINDER_EVERY_MIN", 60) * 60:
+            save()  # one DM per window; the due cards wait for the next one
             return
         lines = []
         for c, age, thr in due[:REMINDER_MAX_LINES]:
@@ -612,7 +644,7 @@ class Polar:
             url = self._card_url(c["id"])
             lines.append("⏰ %s · %s%s" % (label, title, " → <%s|Abrir>" % url if url else ""))
         if len(due) > REMINDER_MAX_LINES:
-            lines.append("… y %d más en Mando" % (len(due) - REMINDER_MAX_LINES))
+            lines.append("… y %d más" % (len(due) - REMINDER_MAX_LINES))
         if len(due) > 1:
             lines.insert(0, "%d cartas te esperan en Mando" % len(due))
         try:
@@ -625,6 +657,7 @@ class Polar:
             return
         for c, _age, thr in due:
             sent[c["id"]] = thr
+        last_at = now.timestamp()
         msgs.append({"channel": channel, "ts": resp["ts"], "ids": [c["id"] for c, _a, _t in due]})
         save()
 

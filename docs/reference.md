@@ -56,6 +56,14 @@ Monday brings one card, not two.
 
 ### Next step and silent reports
 
+The report of an owner task stays visible even when it asks nothing, because it is the owner's answer
+(`POLAR_OWNER_ANSWER=every`, default; `first` keeps only the first one visible). Cards made by the headless router
+run (`ROUTER_TICK=1`) name no session (`slack-router`), so «Pedir cambios» on them starts a new task.
+
+Reminders for open cards skip the owner while he is inside the web UI (mtime of `POLAR_PRESENCE_FILE`, default
+`owner-active` in the data dir, within `POLAR_PRESENCE_SECONDS`, default 150) and send at most one merged DM per
+`POLAR_REMINDER_EVERY_MIN` minutes (default 60).
+
 A report card has a «⏭️ Siguiente paso» button. One tap is the same as «Pedir cambios» with a fixed text that asks
 the session to do the next step it proposed. A report with no `--next`, `--revisar`, `--resume` and no `--file`
 asks the owner for nothing, so Polar stores it as a `--silent` report (no card, no DM). `--card` keeps it as a card.

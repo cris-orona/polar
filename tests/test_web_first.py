@@ -11,7 +11,9 @@ BASE = datetime(2026, 11, 23, 18, 0, 0, tzinfo=timezone.utc)  # 12:00 in Mexico 
 
 
 @pytest.fixture(autouse=True)
-def web(monkeypatch):
+def web(monkeypatch, tmp_path):
+    monkeypatch.setenv("POLAR_PRESENCE_FILE", str(tmp_path / "owner-active"))  # missing: not inside
+    monkeypatch.setenv("POLAR_REMINDER_EVERY_MIN", "0")  # old tests: no throttle
     monkeypatch.setenv("POLAR_DELIVERY", "web")
     monkeypatch.setenv("POLAR_WEB_URL", "https://m.test")
     monkeypatch.setenv("POLAR_TZ", "America/Mexico_City")
@@ -166,3 +168,51 @@ def test_reminders_off_posts_nothing_and_still_cleans_up(monkeypatch, polar, bot
     conn.execute("UPDATE requests SET status='chosen' WHERE id=?", (a,))
     polar.sync_reminders(BASE + timedelta(hours=5, minutes=1))
     assert bot.of("chat_delete") == [{"channel": "D1", "ts": "100.1"}]  # the old reminder still goes away
+
+
+def _active(tmp_path, at):
+    p = tmp_path / "owner-active"
+    p.write_text("")
+    import os
+    os.utime(p, (at.timestamp(), at.timestamp()))
+
+
+def test_no_reminder_while_owner_inside(polar, bot, conn, tmp_path):
+    shown(conn)
+    now = BASE + timedelta(minutes=31)
+    _active(tmp_path, now - timedelta(seconds=60))
+    polar.sync_reminders(now)
+    assert posts(bot) == []
+    polar.sync_reminders(BASE + timedelta(minutes=61))  # outside again; the 60 min step is after his visit
+    assert len(posts(bot)) == 1
+
+
+def test_step_before_last_active_is_skipped(polar, bot, conn, tmp_path):
+    shown(conn)
+    _active(tmp_path, BASE + timedelta(minutes=45))  # he was inside after the 30 min step
+    polar.sync_reminders(BASE + timedelta(minutes=50))
+    assert posts(bot) == []
+    polar.sync_reminders(BASE + timedelta(minutes=61))  # the 60 min step is after his last visit
+    assert len(posts(bot)) == 1 and "1 h" in posts(bot)[0]["text"]
+
+
+def test_one_dm_per_window(monkeypatch, polar, bot, conn):
+    monkeypatch.setenv("POLAR_REMINDER_EVERY_MIN", "60")
+    shown(conn, title="Uno")
+    polar.sync_reminders(BASE + timedelta(minutes=31))
+    assert len(posts(bot)) == 1
+    shown(conn, title="Dos", created=BASE + timedelta(minutes=1))
+    polar.sync_reminders(BASE + timedelta(minutes=45))  # Dos is due at 31, but the window is closed
+    assert len(posts(bot)) == 1
+    polar.sync_reminders(BASE + timedelta(minutes=92))  # window open: Uno 60 min step and Dos 30 min step merge
+    assert len(posts(bot)) == 2
+    text = posts(bot)[1]["text"]
+    assert text.startswith("2 cartas") and "Uno" in text and "Dos" in text
+
+
+def test_long_list_is_capped(polar, bot, conn):
+    for i in range(11):
+        shown(conn, title="C%d" % i)
+    polar.sync_reminders(BASE + timedelta(minutes=31))
+    lines = posts(bot)[0]["text"].split("\n")
+    assert len(lines) == 10 and lines[-1] == "… y 3 más"
