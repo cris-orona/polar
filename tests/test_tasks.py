@@ -51,6 +51,8 @@ class Sh:
             return self.new_rc, ""
         if sub == "send-keys":
             return self.send_rc, ""
+        if sub == "start-flag":
+            return getattr(self, "start_flag", (0, "--model opus\n"))
         return 0, ""
 
     def of(self, sub):
@@ -729,33 +731,6 @@ def test_outcome_report_chosen_not_typed(tk, sh, conn):
     assert conn.execute("SELECT 1 FROM task_notes WHERE request_id=?", (rid,)).fetchone()
 
 
-def test_fable_at_its_limit_starts_on_opus(monkeypatch):
-    """A [difícil] task starts on opus while POLAR_MODEL_FULL_CMD (plus «fable») exits 0. Unset: no check."""
-    from polar import tasks as T
-    monkeypatch.delenv("AGENT_TASK_MODEL", raising=False)
-    monkeypatch.delenv("POLAR_MODEL_FULL_CMD", raising=False)
-    seen = []
-    rc = {"v": 0}
-
-    def fake(argv, **k):
-        seen.append(argv)
-        return type("R", (), {"returncode": rc["v"]})()
-    monkeypatch.setattr(T.subprocess, "run", fake)
-    assert T.model_flag("[difícil] algo") == "--model fable "      # unset: no-op, no call
-    assert seen == []
-    monkeypatch.setenv("POLAR_MODEL_FULL_CMD", "my-tool model-full")
-    assert T.model_flag("[difícil] algo") == "--model opus "
-    assert seen[-1] == ["my-tool", "model-full", "fable"]
-    rc["v"] = 1
-    assert T.model_flag("[difícil] algo") == "--model fable "
-
-    def boom(*a, **k):
-        raise OSError("no tool")
-    monkeypatch.setattr(T.subprocess, "run", boom)
-    assert T.model_flag("[difícil] algo") == "--model fable "
-    assert T.model_flag("normal") == "--model opus "
-
-
 def test_brief_extra_rules_and_server_name(monkeypatch):
     from polar import tasks as T
     monkeypatch.delenv("POLAR_TASK_RULES", raising=False)
@@ -768,46 +743,59 @@ def test_brief_extra_rules_and_server_name(monkeypatch):
 
 
 
-def _launch_registers(tk, sh, monkeypatch, text, full):
-    from polar import tasks as T
-    monkeypatch.delenv("AGENT_TASK_MODEL", raising=False)
-    monkeypatch.setenv("POLAR_MODEL_FULL_CMD", "model-full-tool")  # the check that says the Fable limit is used up
-    monkeypatch.setattr(T.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0 if full else 1})())
+def _launch(tk, text):
     tk.on_message(msg(text))
     tk.tick()
-    assert tk.rows("task")[0]["status"] == "running"
-    return sh.of("register")
+    row = tk.rows("task")[0]
+    return row, row["session_id"]
 
 
-def test_launch_registers_model_with_ran(tk, sh, monkeypatch):
-    """A [fable] task at the Fable limit: the bus learns the wish (fable) and the real start (opus)."""
-    reg = _launch_registers(tk, sh, monkeypatch, "[fable] algo", full=True)
-    sid = tk.rows("task")[0]["session_id"]
-    assert [c[2:] for c in reg] == [["--session", sid, "--model", "fable", "--ran", "opus"]]
+def test_launch_asks_the_bus_for_the_model(tk, sh):
+    sh.start_flag = (0, "--model fable\n")
+    row, sid = _launch(tk, "[fable] algo")
+    assert row["status"] == "running"
+    assert "--model fable " in sh.of("new-session")[0][-1]
+    calls = sh.of("start-flag")
+    assert len(calls) == 1
+    assert calls[0][2:] == ["--session", sid, "--text=" + row["text"]]
+    assert sh.of("register") == []
+
+
+def test_launch_empty_answer_passes_no_model(tk, sh):
+    sh.start_flag = (0, "\n")
+    row, _ = _launch(tk, "algo")
+    assert row["status"] == "running"
+    assert "--model" not in sh.of("new-session")[0][-1]
+
+
+@pytest.mark.parametrize("answer", [(1, "usage: agent-bus ..."), (None, ""), (0, "nonsense"),
+                                    (0, "--model $(reboot)"), (0, "--model a --model b")])
+def test_launch_falls_back_to_opus(tk, sh, answer):
+    sh.start_flag = answer
+    row, _ = _launch(tk, "algo")
+    assert row["status"] == "running"
+    assert sh.of("new-session")[0][-1].count("--model opus ") == 1
+
+
+def test_launch_survives_a_bus_exception(tk, sh):
+    def boom(argv, timeout=15):
+        if len(argv) > 1 and argv[1] == "start-flag":
+            raise OSError("no bus")
+        return sh(argv, timeout)
+    tk.sh = boom
+    row, _ = _launch(tk, "algo")
+    assert row["status"] == "running"
     assert "--model opus " in sh.of("new-session")[0][-1]
 
 
-def test_launch_registers_plain_model(tk, sh, monkeypatch):
-    reg = _launch_registers(tk, sh, monkeypatch, "algo normal", full=False)
-    sid = tk.rows("task")[0]["session_id"]
-    assert [c[2:] for c in reg] == [["--session", sid, "--model", "opus"]]
-
-
-def test_launch_survives_bus_failure(tk, sh, monkeypatch):
-    orig = sh.__call__
-
-    def boom(argv, timeout=15):
-        if len(argv) > 1 and argv[1] == "register":
-            raise OSError("no bus")
-        return orig(argv, timeout)
-    tk.sh = boom
-    assert _launch_registers(tk, sh, monkeypatch, "algo", full=False) == []
-    assert tk.rows("task")[0]["status"] == "running"
-
-
-def test_launch_no_register_when_env_empty(tk, sh, monkeypatch):
-    from polar import tasks as T
-    monkeypatch.setenv("AGENT_TASK_MODEL", "")
-    tk.on_message(msg("algo"))
-    tk.tick()
-    assert tk.rows("task")[0]["status"] == "running" and sh.of("register") == []
+@pytest.mark.parametrize("args,want", [
+    ((0, "--model claude-fable-5-2\n", "X"), "--model claude-fable-5-2 "),
+    ((0, "\n", "X"), ""),
+    ((1, "--model opus", "X"), "X"),
+    ((None, "", "X"), "X"),
+    ((0, "junk", "X"), "X"),
+    ((0, "--model opus[1m]\n", "X"), "--model 'opus[1m]' "),
+])
+def test_parse_model_flag(args, want):
+    from polar.tasks import parse_model_flag
+    assert parse_model_flag(*args) == want

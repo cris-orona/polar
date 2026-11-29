@@ -95,6 +95,7 @@ RELAY_POLL = 20.0            # seconds: the laptop relay (server-tasks, run by s
 STEER_EXPIRE = 24 * 3600     # a steer that nobody took in this time is stale: no message
 SLOT_GRACE = 300             # seconds a new task-* tmux session holds a slot before the bus knows it
 OWNER_BUDGET = 8             # seconds in all for the thread-owner lookup (it runs on the event thread)
+BUS_START_TIMEOUT = 20      # seconds for agent-bus start-flag: it may check the weekly model limit
 BUS_QUICK_TIMEOUT = 10      # seconds for a bus read (owners, session, lineage): a failure falls back
 BUS_TIMEOUT = 120            # seconds for `agent-bus deliver` (it may resume a session)
 SENDING_STALE = 600          # a steer claimed this long ago and never finished: tell the owner
@@ -194,38 +195,21 @@ def fill_thread(template: str, thread: Optional[str], **kw: Any) -> str:
     return out if thread else NO_THREAD_ARG.sub("", out)
 
 
-def task_model(text: str = "") -> str:
-    """The model of a session Polar starts; Env AGENT_TASK_MODEL wins
-    (empty: no --model flag). Else fable for a hard task ([difícil], [dificil] or [fable] in `text`), else opus.
-    Without a --model flag the session takes the default of ~/.claude/settings.json."""
-    env = os.environ.get("AGENT_TASK_MODEL")
-    if env is not None:
-        return env.strip()
-    low = (text or "").lower()
-    return "fable" if any(m in low for m in ("[difícil]", "[dificil]", "[fable]")) else "opus"
+MODEL_FLAG_RE = re.compile(r"--model ([A-Za-z0-9._:\[\]-]+)")
+START_FALLBACK = "--model opus "  # the bus did not answer: never start with no flag (see start_model_flag)
 
 
-def open_model(m: str) -> str:
-    """opus instead of fable while the weekly Fable limit is used up. The check is a command you give in
-    POLAR_MODEL_FULL_CMD: it exits 0 when the weekly limit of that model is used up. It gets the model name as the
-    last argument (for example `my-tool model-full fable`: set POLAR_MODEL_FULL_CMD="my-tool model-full").
-    Unset, or any error: keep `m`."""
-    cmd = os.environ.get("POLAR_MODEL_FULL_CMD", "").strip()
-    if not cmd or not m or "fable" not in m.lower():
-        return m
-    try:
-        full = subprocess.run([os.path.expanduser(x) for x in shlex.split(cmd)] + ["fable"], capture_output=True, timeout=10).returncode == 0
-    except (OSError, subprocess.SubprocessError, ValueError):
-        full = False
-    return "opus" if full else m
+def parse_model_flag(rc: Optional[int], out: str, fallback: str) -> str:
+    """The `--model M ` flag in an answer of `agent-bus start-flag` or `resume-flag`. An empty line: no flag.
+    A failed call or odd text: `fallback`."""
+    if rc != 0:
+        return fallback
+    line = (out or "").strip()
+    if not line:
+        return ""
+    m = MODEL_FLAG_RE.fullmatch(line)
+    return "--model %s " % shlex.quote(m.group(1)) if m else fallback
 
-
-def model_flag(text: str = "") -> str:
-    m = open_model(task_model(text))
-    return ("--model %s " % shlex.quote(m)) if m else ""
-
-
-RESUME_FLAG_RE = re.compile(r"--model ([A-Za-z0-9._:\[\]-]+)")
 
 # Path of the polar command inside a task session. POLAR_TASK_RULES adds your own rules to the brief (after «no browser»).
 POLAR_BIN = os.environ.get("POLAR_BIN") or "~/polar/bin/polar"
@@ -1536,9 +1520,7 @@ class Tasks:
         path_env = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin",
                                     "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
         extra = os.environ.get("POLAR_CLAUDE_ARGS", "--permission-mode auto")  # same mode as laptop sessions
-        wanted = task_model(t.get("text") or "")
-        started = open_model(wanted)  # one call: opus while the weekly Fable limit is used up
-        flag = ("--model %s " % shlex.quote(started)) if started else ""
+        flag = self.start_model_flag(sid, t.get("text") or "")  # the bus holds the rule and records the choice
         cmd = "env PATH=%s POLAR_TASK_ID=%s POLAR_SESSION_ID=%s %s %s %s--session-id %s \"$(cat %s)\"" % (
             shlex.quote(path_env), t["id"], sid, shlex.quote(claude), extra, flag, sid,
             shlex.quote(str(bfile)))
@@ -1548,36 +1530,31 @@ class Tasks:
             self.say(t["channel"], t["thread_ts"], "⚠️ No pude abrir la sesión en %s." % SERVER_LABEL)
             return False
         self.update(t["id"], status="running", tmux=name, session_id=sid, started_at=db.now_iso())
-        self.register_model(sid, wanted, started)
         self.status_line(t["id"], "▶️ Abrí \"%s\" en %s (%s). En la laptop aparece como pestaña ☁️." % (
             t["title"], SERVER_LABEL, name))
         return True
 
-    def register_model(self, sid: str, wanted: str, started: str) -> None:
-        """Tell the bus the model of a session Polar started: `wanted` is the choice; `--ran` says the session
-        started on another model (Fable at its limit runs opus). Best effort: any failure is ignored."""
-        if not wanted:
-            return
-        args = [self.bus_bin(), "register", "--session", sid, "--model", wanted]
-        if started != wanted:
-            args += ["--ran", started]
+    def start_model_flag(self, sid: str, text: str) -> str:
+        """The --model flag of a new task session. The rule lives in the bus (`agent-bus start-flag`): opus, fable
+        for a hard task ([difícil], [dificil] or [fable] in `text`), env AGENT_TASK_MODEL wins (empty: no flag),
+        opus while the weekly Fable limit is used up. The bus also records the choice for `sid`, so a handoff, a
+        wake or a resume keeps it. No answer (old bus, timeout, odd text): `--model opus `, never no flag: without
+        one the session takes the default of ~/.claude/settings.json and may stop at a model-limit question."""
         try:
-            self.sh(args, BUS_QUICK_TIMEOUT)
+            rc, out = self.sh([self.bus_bin(), "start-flag", "--session", sid, "--text=" + text], BUS_START_TIMEOUT)
         except Exception:  # noqa: BLE001 - the launch must not fail on the bus
-            pass
+            return START_FALLBACK
+        return parse_model_flag(rc, out, START_FALLBACK)
 
     def resume_model_flag(self, session_id: str) -> str:
-        """The --model flag of a resumed session. Env AGENT_TASK_MODEL set (also empty): as for a new task.
-        Else the model the bus saved for the session (`agent-bus resume-flag`). Anything else (old bus, timeout,
-        odd text): no flag, so the native resume keeps the model the session was saved on."""
-        if os.environ.get("AGENT_TASK_MODEL") is not None:
-            return model_flag()
+        """The --model flag of a resumed session: what `agent-bus resume-flag` answers (the model the bus saved for
+        the session; it applies env AGENT_TASK_MODEL itself). Anything else (old bus, timeout, odd text): no flag,
+        so the native resume keeps the model the session was saved on."""
         try:
             rc, out = self.sh([self.bus_bin(), "resume-flag", session_id], BUS_QUICK_TIMEOUT)
         except Exception:  # noqa: BLE001
             return ""
-        m = RESUME_FLAG_RE.fullmatch((out or "").strip()) if rc == 0 else None
-        return "--model %s " % shlex.quote(m.group(1)) if m else ""
+        return parse_model_flag(rc, out, "")
 
     def resume_session(self, session_id: str) -> bool:
         """Start `claude --resume <id>` in tmux `task-<first 8>`. Do nothing when that session lives.

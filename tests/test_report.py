@@ -259,13 +259,10 @@ def test_resume_bus_exception_passes_no_model(conn, tmp_path, monkeypatch):
     assert "--model" not in [c for c in sh.calls if c[1] == "new-session"][0][-1]
 
 
-def test_resume_env_wins(conn, tmp_path, monkeypatch):
-    cmd, sh = _resume_cmd(conn, tmp_path, monkeypatch, flag=(0, "--model claude-fable-5-2"), env="opus")
-    assert "--model opus --resume " + SID in cmd
-    assert not [c for c in sh.calls if c[1] == "resume-flag"]
-    cmd, sh = _resume_cmd(conn, tmp_path, monkeypatch, flag=(0, "--model claude-fable-5-2"), env="")
-    assert "--model" not in cmd
-    assert not [c for c in sh.calls if c[1] == "resume-flag"]
+def test_resume_asks_the_bus_even_with_env_set(conn, tmp_path, monkeypatch):
+    cmd, sh = _resume_cmd(conn, tmp_path, monkeypatch, flag=(0, "--model sonnet\n"), env="opus")
+    assert "--model sonnet --resume " + SID in cmd
+    assert len([c for c in sh.calls if c[1] == "resume-flag"]) == 1
 
 
 class ScopeErr(Exception):
