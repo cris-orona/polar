@@ -624,6 +624,11 @@ class _Handler(CloseOnError):
             return
         try:
             code, out = perform(self.server.polar, body)  # type: ignore[attr-defined]
+            if code >= 400 and isinstance(body.get("id"), str):
+                # A tap on a card that did nothing (refused, stale, or a failed post). The weekly figures count this
+                # prefix; an exception is counted by «web action failed:» below. Fixed text only, never user text.
+                log.warning("web tap failed: %s %s %d: %s", _clip(body.get("action"), 20), _clip(body["id"], 20),
+                            code, _clip(out.get("error") or "", 100))
         except Exception as exc:  # never show the text: it could hold a token
             log.error("web action failed: %s", type(exc).__name__)
             code, out = 500, {"ok": False, "error": "Error interno."}

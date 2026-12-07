@@ -75,9 +75,12 @@ def build(conn: Any = None, where: Optional[Path] = None, week: str = "") -> Dic
     context = ""
     if last is not None:
         context += "Edición anterior: %s\n\n" % last
+    figures = revise_digest.figures_block(conn if conn is not None else db.connect()) + "\n"
+    head = context
     context += revise_digest.markdown(items, 7)
     if len(context) > MAX_CONTEXT:
         context = context[:MAX_CONTEXT - 40] + "\n… (lista cortada)\n"
+    context = head + figures + context[len(head):]   # the block never cuts the list
     return {"edition": n, "text": text, "context": context, "corrections": len(items)}
 
 

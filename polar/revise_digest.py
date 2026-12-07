@@ -63,18 +63,26 @@ def save(text: str) -> str:
     return str(path)
 
 
+def figures_block(conn: Any) -> str:
+    """The weekly figures (last full week next to the week before), Spanish text. Never raises."""
+    from polar import weekly_figures
+    return weekly_figures.block(conn)
+
+
 def start(items: List[Dict[str, Any]], days: int, port: Optional[int] = None,
-          token: Optional[str] = None) -> Dict[str, Any]:
+          token: Optional[str] = None, figures: str = "") -> Dict[str, Any]:
     """Send the digest to Polar's local web API as one owner task. Return its JSON answer."""
     from polar import webapi
     import os
     port = port or int(os.environ.get("POLAR_WEB_PORT") or webapi.DEFAULT_PORT)
     token = token or webapi.load_token()
-    full = markdown(items, days)
+    full = figures + ("\n" if figures else "") + markdown(items, days)
     path = save(full)
-    context = "Lista completa (%d): %s\n\n" % (len(items), path) + full
+    head = "Lista completa (%d): %s\n\n" % (len(items), path)
+    context = head + markdown(items, days)
     if len(context) > MAX_CONTEXT:
         context = context[:MAX_CONTEXT - 60] + "\n… (lista cortada: lee el archivo de arriba)\n"
+    context = head + figures + ("\n" if figures else "") + context[len(head):]   # the block never cuts the list
     body = json.dumps({"action": "task", "text": BRIEF.format(days=days, n=len(items)),
                        "context": context}).encode("utf-8")
     req = urllib.request.Request(
@@ -85,10 +93,12 @@ def start(items: List[Dict[str, Any]], days: int, port: Optional[int] = None,
 
 
 def run(days: int = 7, send: bool = False, min_items: int = 2, conn: Any = None) -> Dict[str, Any]:
-    items = corrections(conn if conn is not None else db.connect(), days)
+    conn = conn if conn is not None else db.connect()
+    items = corrections(conn, days)
+    figures = figures_block(conn)
     if not send:
-        return {"count": len(items), "markdown": markdown(items, days)}
+        return {"count": len(items), "markdown": figures + "\n" + markdown(items, days)}
     if len(items) < min_items:
         return {"count": len(items), "started": False, "why": "fewer than %d corrections" % min_items}
-    answer = start(items, days)
+    answer = start(items, days, figures=figures)
     return {"count": len(items), "started": bool(answer.get("ok")), "answer": answer}

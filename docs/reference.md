@@ -43,6 +43,12 @@ checked» section: a heading or bold line with revisé / comprobé / verificaci�
 characters under it. Polar refuses it otherwise (exit 1, the reason in `error`). Scripts, the release desk and
 `--silent` notices are exempt. Off switch: `POLAR_REPORT_EVIDENCE=off`.
 
+Both `revise-digest` and `product-edition` put a block of weekly figures before the corrections (`polar/weekly_figures.py`):
+the last full week (Monday to Monday, local time in `POLAR_TZ`, default UTC) next to the week before. It counts cards (canary cards
+apart), real corrections (`instructions` and a `via` that is not a one-tap button) with rates, one-tap follow-ups,
+«Responder» notes, hidden cards, owner texts with no task, time to decide, delivery to the session (agent-bus DB),
+and from `data/polar.log` dead clicks, restarts, failed web taps (`web action failed:` lines and `web tap failed:` lines except a 409 repeat tap on a card already decided or replaced, which is counted apart)
+and closed connections. A missing source prints «sin dato». It is read only.
 `polar revise-digest [--days 7]` prints the owner's real corrections («Pedir cambios»; a `--next` tap is not one).
 `--start` saves the full list in `data/revise-digest/<date>.md` and starts one owner task through the web API
 (`POLAR_WEB_PORT`): the session groups them and proposes 1–3 rules in one decision card. It starts nothing with fewer
