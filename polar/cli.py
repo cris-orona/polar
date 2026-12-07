@@ -597,6 +597,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             text = fh.read().strip()
     if args.silent and args.file:
         raise ValueError("--silent sends no DM, so there is no thread for --file; drop one of them")
+    db.check_report_answer(text, args.requester, args.silent)
     db.check_report_evidence(text, args.requester, args.silent)  # the evidence rule uses the flag the caller gave
     if (not args.silent and not args.card and db.asks_nothing(args.next, args.revisar, args.resume, args.file)
             and not db.owes_answer(db.connect(), args.requester)):

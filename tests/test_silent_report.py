@@ -53,7 +53,7 @@ def test_catch_up_skips_a_row_with_null_ts(polar, bot, conn):
 
 def test_cli_prints_id_and_refuses_file(capsys, tmp_path):
     f = tmp_path / "r.md"
-    f.write_text("hola")
+    f.write_text("Resultado: hola, todo quedó listo.")
     att = tmp_path / "a.pdf"
     att.write_text("x")
     assert cli.main(["report", "--title", "T", "--text-file", str(f), "--silent", "--next", "Sigue"]) == 0
@@ -90,7 +90,7 @@ def test_next_on_a_silent_report_with_no_reader_starts_a_task(polar, bot, conn):
 
 def _run(tmp_path, *extra):
     f = tmp_path / "r.md"
-    f.write_text("hola")
+    f.write_text("Resultado: hola, todo quedó listo.")
     assert cli.main(["report", "--title", "T", "--text-file", str(f), *extra]) == 0
 
 

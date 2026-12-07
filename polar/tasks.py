@@ -225,7 +225,7 @@ def _extra_rules() -> str:
 BRIEF = (
     "Owner task from Polar (task {id}): {text}\n\n"
     "Rules: read ~/.claude/CLAUDE.md. You run on {where}: no browser{extra_rules} "
-    "Start with memory recall, then investigate and write a short plan. "
+    "Start with memory recall, then investigate. "
     "A card that asks the owner to approve or choose must explain the proposal in the card: --text-file with what it is, what changes for whom, a real example and the risk (5-8 lines, Spanish), plus --link to the PR or doc. Never send him to the terminal. "
     "Send reading-heavy work (repo exploration, log scans, wide queries) to subagents on Sonnet "
     "(general-purpose is Sonnet; pass model: \"sonnet\" to Explore); keep decisions and critical edits here. "
@@ -235,7 +235,13 @@ BRIEF = (
     "If a step needs the laptop (browser, a laptop-only MCP), hand it off: polar handoff --title T --text-file F --requester \"<your session id> <your tmux name>\"; the laptop session sends you the result. "
     "When you finish (or stop for good), send one report: polar report --title \"<qué quedó, en español>\" "
     "--text-file <md> --card [--link \"PR=<url>\"] [--link \"Documento=<url>\"] [--file <pdf>] --requester <same as above>. "
-    "Body: 3 to 6 lines in Spanish: what you did, what is in staging or production, what is left and who has it. "
+    "The report is in Spanish and starts with the answer. Line 1 is `Resultado: <one sentence: the direct answer to his "
+    "request, or the verdict>`; if he asked a question, that sentence answers it. Then at most 6 lines with what matters "
+    "to him: what is in staging or production, what is left and who has it. The details come after, under headings: "
+    "tables, numbers, what you checked and did not check (`Qué revisé y qué no` is required). "
+    "Do not repeat his request at the top. polar report refuses a report whose first line is not the result line. "
+    "Example: `Resultado: Sí, podemos continuar. Todos los agentes están en la cuenta de trabajo y ninguno está "
+    "detenido por límite.` "
     "Put documents and artifacts as links (PR, Wiki, claude.ai artifact) or --file for a PDF; never only a local path."
 )
 
@@ -716,8 +722,16 @@ class Tasks:
                     ", hecha por «%s»" % who if who else "", req["id"], req["id"]))
         if said:
             body += "\n\nLa tarjeta decía:\n" + said[:MAX_CARD_QUOTE]
+        first = self.original_request(who)
+        if first:  # a follow-up click carries only the step text: the new session also needs the real question
+            body += "\n\nLa petición original del dueño (tarea %s):\n%s" % (first[0], first[1][:MAX_CARD_QUOTE])
         return self._insert("task", "triage" if self.triage_on() else "queued", clip_title(body), body, channel,
                             thread, msg_ts or "card:" + req["id"], where_hint=DEFAULT_WHERE)
+
+    def original_request(self, requester: str) -> Optional[Tuple[str, str]]:
+        """(task id, text) of the owner task behind a requester (see db.task_of_requester), or None."""
+        row = db.task_of_requester(self.conn, requester)
+        return (row["id"], row["text"]) if row and (row["text"] or "").strip() else None
 
     def orphan_said(self, req: Dict[str, Any]) -> str:
         """What the owner reads in the card's thread when his text started a task."""

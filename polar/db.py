@@ -413,6 +413,76 @@ def validate_report(links: Any, files: Any, resume: Optional[str], nxt: Any = No
     return out
 
 
+# A report of an owner task starts with the answer. a client UI shows the «Resultado» line as the card headline (its
+# report_result), or, under a «Respuesta» / «Resultado» heading, the first plain line after it. This is the same
+# form: `Resultado: <one sentence>`, `**Resultado:** …`, `## Resultado: …`, or the heading with the sentence under it.
+RESULT_LINE_RE = re.compile(
+    r"^\s*(?:#+\s*)?(?:\*\*|__)?\s*(Resultado|Respuesta)(?![\wáéíóúñ])\s*(?:\*\*|__)?\s*[:\-–—]?\s*(?:\*\*|__)?\s*(.*)$", re.I)
+RESULT_MIN_CHARS = 10
+ANSWER_HINT = ("the report of an owner task starts with the answer. Make the first line exactly "
+               "`Resultado: <one sentence: the direct answer to his request, or the verdict>` (at least %d characters), "
+               "then at most 6 lines of what matters to him, then the details under headings. Do not start with "
+               "«Qué pediste» or a repeat of his request. A heading «## Resultado» or «## Respuesta» with the sentence "
+               "on the next line is also accepted. Fix the first lines and send the report again." % RESULT_MIN_CHARS)
+
+
+def answer_missing(text: str) -> bool:
+    """True when the first non-empty line of the report is not the result line (see RESULT_LINE_RE)."""
+    lines = [l for l in (text or "").splitlines() if l.strip()]
+    if not lines:
+        return True
+    m = RESULT_LINE_RE.match(lines[0])
+    if not m:
+        return True
+    rest = m.group(2)
+    if not re.sub(r"[\s*_`]+", "", rest):  # label alone: the sentence is the next line, which the client UI shows
+        rest = lines[1] if len(lines) > 1 and not lines[1].lstrip().startswith(("#", "|", "---", "```")) else ""
+    return len(re.sub(r"[\s*_`]+", "", rest)) < RESULT_MIN_CHARS
+
+
+def task_of_requester(conn: Any, requester: Optional[str]) -> Optional[Any]:
+    """The Polar task row (kind «task») behind a requester «<session> [task-<id>|<pane>]», or None.
+    First the id in `task-<8 hex>` (the form the BRIEF gives). `task-w<8 hex>` is a tmux name made from the session id,
+    not a task id, so it does not match. Then the session id itself: Polar keeps `tasks.session_id` on the session that
+    now runs the task (follow_bus moves it to a handoff successor)."""
+    parts = (requester or "").split()
+    if parts[:1] == ["prod-op"]:
+        parts = parts[2:]
+    if not parts:
+        return None
+    m = re.fullmatch(r"task-([0-9a-f]{8})", parts[1]) if len(parts) > 1 else None
+    if m:
+        row = conn.execute("SELECT * FROM tasks WHERE id=? AND kind='task'", (m.group(1),)).fetchone()
+        if row:
+            return row
+    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", parts[0]):
+        return conn.execute("SELECT * FROM tasks WHERE session_id=? AND kind='task' ORDER BY created_at DESC LIMIT 1",
+                            (parts[0],)).fetchone()
+    return None
+
+
+def check_report_answer(text: str, requester: Optional[str], silent: bool, conn: Any = None) -> None:
+    """Refuse the report of an owner-task session that does not start with the answer. It applies when the requester
+    belongs to a task in the tasks table AND the caller is that session: POLAR_SESSION_ID in the environment (set when
+    Polar starts or resumes a session, tasks.py) equals its session id. The requester text alone never decides: the
+    daemon notice «Terminó sin informe» sends `<sid> <pane>` and could carry the same `task-<id>` words. A script that reports
+    about a task session (server-tasks «Terminó sin informe», agent-bus notices, even run inside an agent's shell)
+    names another session and has neither, so it passes; machine-watch, claude-account, public-mirror and the release
+    desk have no session id. POLAR_REPORT_ANSWER=off turns the rule off."""
+    if silent or os.environ.get("POLAR_REPORT_ANSWER", "").lower() == "off" or not answer_missing(text):
+        return
+    parts = (requester or "").split()
+    if parts[:1] == ["prod-op"]:
+        parts = parts[2:]
+    if not parts:
+        return
+    row = task_of_requester(conn or connect(), requester)
+    if not row:
+        return
+    if (os.environ.get("POLAR_SESSION_ID") or "") == parts[0]:  # the caller says who it is, not the requester text
+        raise ValueError(ANSWER_HINT)
+
+
 DEFAULT_OWNER_DM = "D0000000000"  # placeholder: set POLAR_OWNER_DM. Polar stores the channel it really uses in meta
 
 

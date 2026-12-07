@@ -42,6 +42,10 @@ A report from a session (requester starts with a session id, also after `prod-op
 checked» section: a heading or bold line with revisé / comprobé / verificación / pruebas / checked, with at least 12
 characters under it. Polar refuses it otherwise (exit 1, the reason in `error`). Scripts, the release desk and
 `--silent` notices are exempt. Off switch: `POLAR_REPORT_EVIDENCE=off`.
+A report of an owner-task session (the caller's `POLAR_SESSION_ID` matches a task) must also start with the answer:
+line 1 is `Resultado: <one sentence>` (at least 10 characters), or a «Resultado» / «Respuesta» heading with the
+sentence under it. Polar refuses it otherwise. Off switch: `POLAR_REPORT_ANSWER=off`. A follow-up task from a card
+also carries the owner's original request.
 
 Both `revise-digest` and `product-edition` put a block of weekly figures before the corrections (`polar/weekly_figures.py`):
 the last full week (Monday to Monday, local time in `POLAR_TZ`, default UTC) next to the week before. It counts cards (canary cards
