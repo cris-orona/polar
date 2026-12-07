@@ -203,6 +203,9 @@ class Polar:
             who = recipient.resolve(self.user, req, self.owner_id, msgs, info)
             if who:
                 db.set_extra(self.conn, req["id"], "recipient", who)
+            names = recipient.mentions(self.user, req.get("draft_text"), found.get("orig_text"))
+            if names:  # display only: a client UI shows these names in place of the <@U...> codes
+                db.set_extra(self.conn, req["id"], "mentions", names)
 
     def _display_name(self, msg: Dict[str, Any]) -> Optional[str]:
         uid = msg.get("user")

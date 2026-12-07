@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 log = logging.getLogger("polar.recipient")
 
 MAX_MEMBERS = 5
+MAX_MENTIONS = 20
 THREAD_LAST = 3
 THREAD_CHARS = 200
 
@@ -60,6 +61,27 @@ def plain(text: str, names: Dict[str, str]) -> str:
     text = _SPECIAL.sub(lambda m: "@" + m.group(1), text)
     text = _LINK.sub(lambda m: m.group(2) or m.group(1), text)
     return " ".join(text.split())
+
+
+def mentions(client: Any, *texts: Optional[str]) -> Dict[str, str]:
+    """{user id: real name} for the people tagged (<@U...>) in the texts. An id that cannot be read is left out.
+
+    Display only: a client UI shows these names instead of the codes. Never raises."""
+    from polar import inbox
+    out: Dict[str, str] = {}
+    try:
+        ids: List[str] = []
+        for text in texts:
+            for uid, _ in _MENTION.findall(text or ""):
+                if uid not in ids:
+                    ids.append(uid)
+        for uid in ids[:MAX_MENTIONS]:
+            name = inbox.user_name(client, uid)
+            if name:
+                out[uid] = name
+    except Exception as exc:
+        log.warning("mention names failed: %s", _code(exc))
+    return out
 
 
 def last_messages(client: Any, msgs: List[Dict[str, Any]], n: int = THREAD_LAST) -> List[Dict[str, str]]:
