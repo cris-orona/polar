@@ -309,8 +309,11 @@ def test_new_task_from_web(web, polar, bot, conn):
     assert call(web, body={"action": "task"})[0] == 400
 
 
-def test_calendar_not_connected_and_shape(web, polar):
+def test_calendar_not_connected_and_shape(web, polar, tmp_path, monkeypatch):
     from polar import gcal
+    monkeypatch.setenv("POLAR_DATA_DIR", str(tmp_path))  # an empty data dir: the answer cannot depend on a real token
+    gcal._cache.clear()
+    gcal._failed.clear()
     st, out = call(web, body={"action": "cal_today"})
     assert st == 200 and out["connected"] is False
     assert call(web, body={"action": "cal_auth_finish", "pasted": "x"})[0] == 400

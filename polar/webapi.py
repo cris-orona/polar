@@ -119,7 +119,7 @@ def calendar_action(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     except ValueError as exc:
         return 400, {"ok": False, "error": str(exc)}
     except Exception as exc:  # never the text: it could hold a token
-        log.error("calendar failed: %s", type(exc).__name__)
+        gcal.log_failure(log, exc)
         name = type(exc).__name__
         msg = "Google no dejó leer el calendario (%s)." % name
         if name == "HttpError" and "accessNotConfigured" in str(getattr(exc, "content", b""))[:2000]:
