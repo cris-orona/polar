@@ -183,7 +183,12 @@ Polar only does not see DMs.
   The task or steer text ends with «Archivos adjuntos del mensaje (N): …» and the command
   `polar files <message ts>`, which prints the local paths (the laptop wrapper copies the files to
   `~/.local/state/polar/files/` first). The notice says «🧭 Recibido (📎 2 archivos).». A message with only
-  a file is a task («Revisa los archivos adjuntos.»). A message with files never becomes a pick list. HEIC
+  a file is a task («Revisa los archivos adjuntos.»). A voice note or video (`audio/*`, `video/*`) is
+  transcribed first: the Slack caption, else local `ffmpeg` + `whisper-cli` (model `POLAR_WHISPER_MODEL`, default
+  `~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin`, 300 s limit) in a thread, so the Slack ack is not held. The
+  text goes into the task as «Transcripción de …». `claude -p --model haiku` splits it into topics: one topic is
+  one task; 2 or more topics are a pick list (2 are enough here; typed lists need 3), each item with its topic text
+  and a pointer to `polar files <ts>`. No binary, no model or any failure: a plain file task. A message with files never becomes a pick list. HEIC
   photos become JPEG. Folders older than 30 days are deleted. `polar thread` lists the `files` of each
   message; `polar files <file id>` downloads one.
 - `polar replay <message ts>` reads one DM of the owner again: for a message that came while Polar was down

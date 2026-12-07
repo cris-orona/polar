@@ -246,6 +246,35 @@ def clip_title(text: str) -> str:
     return first if len(first) <= TITLE_MAX else first[: TITLE_MAX - 1] + "…"
 
 
+TOPIC_PROMPT = (
+    "Divide esta transcripción de una nota de voz en los temas distintos que menciona. Un tema es una tarea o "
+    "petición separada. Si todo es un solo tema, devuelve uno. Responde SOLO con JSON estricto: "
+    '{"topics":[{"title":"<máximo 70 caracteres, en español>","text":"<todo el contenido de ese tema>"}]}'
+    "\n\nTranscripción:\n")
+TOPIC_TIMEOUT = 90
+MAX_TOPICS = 10
+AUDIO_MIN_ITEMS = 2  # a voice note with 2 topics is a pick list; a typed list needs MIN_ITEMS
+
+
+def parse_topics(out: str) -> List[Dict[str, str]]:
+    """The topics in the answer of `claude -p --output-format json`. [] on anything odd."""
+    try:
+        data = json.loads((out or "").strip())
+        if isinstance(data, dict) and "topics" not in data and isinstance(data.get("result"), str):
+            data = data["result"]
+        if isinstance(data, str):
+            raw = data.strip()
+            data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+        topics = []
+        for t in data["topics"][:MAX_TOPICS]:
+            title, text = " ".join(str(t["title"]).split()), str(t["text"]).strip()
+            if title and text:
+                topics.append({"title": title[:70], "text": text})
+        return topics
+    except Exception:
+        return []
+
+
 def split_items(text: str) -> List[str]:
     """Return the items of a list-like message, or [] when it is not a list."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -315,6 +344,7 @@ class Tasks:
         self._coord_alert_at: Optional[float] = None  # when the last alarm went; None: no alarm open
         self.intake: Callable[[Dict[str, Any]], Any] = self.on_message  # Polar sets its own entry here
         self._type_fails: Dict[str, int] = {}  # request id -> failed tries to type its answer
+        self._audio_busy: set = set()  # message ts whose voice note is being transcribed
         self._catchup_at: Optional[float] = None          # last catch-up round; None: not run yet
         self._catchup_threads_at: Optional[float] = None  # last round that read threads
         self.spawn: Callable[[Callable[[], Any]], Any] = lambda fn: threading.Thread(
@@ -736,6 +766,11 @@ class Tasks:
         if self.conn.execute("SELECT 1 FROM tasks WHERE msg_ts=?", (ts,)).fetchone() or \
                 self.conn.execute("SELECT 1 FROM picks WHERE source_ts=?", (ts,)).fetchone():
             return
+        if files.has_audio(found) and not ARROW.match(text) and not (thread and thread != ts):
+            if ts not in self._audio_busy:  # transcription takes minutes: not in the Slack handler
+                self._audio_busy.add(ts)
+                self.spawn(lambda: self._audio_message(channel, ts, thread, text, found))
+            return
         note, seen = self.attach(found, ts)
         m = ARROW.match(text)
         if m:
@@ -753,6 +788,57 @@ class Tasks:
         tid = self.create_task(channel, ts, ts, with_note(text, note), intake=True, own_thread=thread)
         if tid:
             self.status_line(tid, self.received("🧭 Recibido%s." % seen))
+
+    def _caption(self, f: Dict[str, Any]) -> Optional[str]:
+        from polar.inbox import transcript_of
+        from polar.tokens import get_token
+        return transcript_of(f, get_token("user") or "")
+
+    def _topics(self, transcript: str) -> List[Dict[str, str]]:
+        """Split a transcript into topics with a small model. [] when it cannot."""
+        claude = self.claude_bin()
+        if not claude:
+            return []
+        try:
+            rc, out = self.sh([claude, "-p", "--model", "haiku", "--output-format", "json",
+                               TOPIC_PROMPT + transcript[:30000]], TOPIC_TIMEOUT)
+        except Exception:
+            return []
+        return parse_topics(out) if rc == 0 else []
+
+    def _audio_message(self, channel: str, ts: str, thread: Optional[str], text: str,
+                       found: List[Dict[str, Any]]) -> None:
+        """A top-level message with a voice note or video: transcribe, split into topics, then one task or a
+        pick list. Runs in a thread. Any failure falls back to a normal file task."""
+        try:
+            rows: List[Dict[str, Any]] = []
+            try:
+                rows = files.save(found, ts, self.fetch)
+                files.add_transcripts(rows, found, self._caption)
+                note = files.describe(rows, ts)
+                ok = len([r for r in rows if r.get("path")])
+                seen = ["📎 %d archivo%s" % (ok, "" if ok == 1 else "s")] if ok else []
+                if len(rows) > ok:
+                    seen.append("⚠️ no pude bajar %d" % (len(rows) - ok))
+                seen_s = " (" + ", ".join(seen) + ")" if seen else ""
+            except Exception as exc:
+                log.error("audio files of %s not saved: %s", ts, type(exc).__name__)
+                rows, (note, seen_s) = [], self.attach(found, ts)
+            transcript = "\n\n".join(r["transcript"] for r in rows if r.get("transcript"))
+            topics = self._topics(transcript) if transcript else []
+            if len(topics) >= AUDIO_MIN_ITEMS:
+                tail = "\n\n(Mensaje original: %s)" % text if text else ""
+                tail += "\n\nNota de voz completa y su transcripción: `polar files %s`." % ts
+                self._post_pick(channel, ts, [t["title"] + "\n" + t["text"] + tail for t in topics])
+                return
+            head = text or (topics[0]["title"] if topics else ONLY_FILES)
+            tid = self.create_task(channel, ts, ts, head + "\n\n" + note, intake=True, own_thread=thread)
+            if tid:
+                self.status_line(tid, self.received("🧭 Recibido%s." % seen_s))
+        except Exception:
+            log.exception("voice note %s failed", ts)
+        finally:
+            self._audio_busy.discard(ts)
 
     def _caught(self, key: str, now: float) -> float:
         """The time up to which a catch-up round already read the DM. First run: one hour back."""

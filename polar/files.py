@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 import urllib.parse
@@ -165,6 +166,97 @@ def save(found: List[Dict[str, Any]], key: str, fetch: Optional[Fetch] = None) -
     return rows
 
 
+# -- audio and video: local transcription (whisper.cpp) ----------------------------
+WHISPER_TIMEOUT = 300
+DEFAULT_MODEL = "~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin"
+BIN_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+
+
+def is_audio(mimetype: Optional[str]) -> bool:
+    return (mimetype or "").lower().startswith(("audio/", "video/"))
+
+
+def has_audio(found: List[Dict[str, Any]]) -> bool:
+    return any(is_audio(f.get("mimetype")) for f in found)
+
+
+WHISPER_PY = "~/.local/share/whisper/venv/bin/python"  # a venv with pywhispercpp, when whisper-cli is missing
+PY_SNIPPET = ("import sys\nfrom pywhispercpp.model import Model\n"
+              "m = Model(sys.argv[1], print_progress=False, print_realtime=False)\n"
+              "print(' '.join(s.text for s in m.transcribe(sys.argv[2], language='auto')))")
+
+
+def _to_wav(path: str, wav: str, run: Callable[..., Any], search: str) -> bool:
+    """16 kHz mono WAV with ffmpeg, else macOS afconvert (m4a, mp4, aac, mp3, wav; not webm or ogg)."""
+    ffmpeg, afconvert = shutil.which("ffmpeg", path=search), shutil.which("afconvert", path=search)
+    if ffmpeg:
+        argv = [ffmpeg, "-y", "-i", path, "-ar", "16000", "-ac", "1", "-f", "wav", wav]
+    elif afconvert:
+        argv = [afconvert, "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path, wav]
+    else:
+        log.warning("transcription skipped: no ffmpeg or afconvert")
+        return False
+    r = run(argv, capture_output=True, timeout=WHISPER_TIMEOUT)
+    if r.returncode != 0:
+        log.warning("%s failed (%s)", os.path.basename(argv[0]), r.returncode)
+    return r.returncode == 0
+
+
+def transcribe(path: str, run: Callable[..., Any] = subprocess.run) -> Optional[str]:
+    """Text of an audio or video file with local whisper.cpp (whisper-cli, else pywhispercpp), or None.
+    Never raises."""
+    model = os.path.expanduser(os.environ.get("POLAR_WHISPER_MODEL") or DEFAULT_MODEL)
+    search = os.pathsep.join(BIN_DIRS)
+    whisper = shutil.which("whisper-cli", path=search)
+    py = os.path.expanduser(os.environ.get("POLAR_WHISPER_PY") or WHISPER_PY)
+    if not os.path.isfile(model) or not (whisper or os.path.isfile(py)):
+        log.warning("transcription skipped: the whisper model or engine is missing")
+        return None
+    tmp = tempfile.mkdtemp(prefix="polar-whisper-")
+    try:
+        wav, base = os.path.join(tmp, "in.wav"), os.path.join(tmp, "out")
+        if not _to_wav(path, wav, run, search):
+            return None
+        if whisper:
+            r = run([whisper, "-m", model, "-l", "auto", "-nt", "-otxt", "-of", base, "-f", wav],
+                    capture_output=True, timeout=WHISPER_TIMEOUT)
+            if r.returncode != 0:
+                log.warning("whisper-cli failed (%s)", r.returncode)
+                return None
+            with open(base + ".txt", encoding="utf-8", errors="replace") as fh:
+                out = fh.read()
+        else:
+            r = run([py, "-c", PY_SNIPPET, model, wav], capture_output=True, text=True, timeout=WHISPER_TIMEOUT)
+            if r.returncode != 0:
+                log.warning("pywhispercpp failed (%s)", r.returncode)
+                return None
+            out = r.stdout or ""
+        text = " ".join(out.split())
+        return text or None
+    except Exception as exc:
+        log.warning("transcription failed: %s", type(exc).__name__)
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def add_transcripts(rows: List[Dict[str, Any]], found: List[Dict[str, Any]],
+                    caption: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
+                    run: Callable[..., Any] = subprocess.run) -> None:
+    """Set `transcript` on the saved audio and video rows: the Slack caption first, then whisper."""
+    by_id = {f.get("id"): f for f in found}
+    for r in rows:
+        if not (r.get("path") and is_audio(r.get("mimetype"))):
+            continue
+        try:
+            text = caption(by_id.get(r.get("id")) or {}) if caption else None
+        except Exception:
+            text = None
+        text = text or transcribe(r["path"], run)
+        if text:
+            r["transcript"] = text
+
+
 def describe(rows: List[Dict[str, Any]], key: str) -> str:
     """The lines a session reads at the end of the task text."""
     if not rows:
@@ -181,6 +273,9 @@ def describe(rows: List[Dict[str, Any]], key: str) -> str:
         parts.append("Archivos adjuntos del mensaje (%d): %s. Para abrirlos ejecuta `polar files %s`: imprime la "
                      "ruta local de cada uno; léelos con Read (las imágenes también)." % (
                          len(ok), "; ".join(label(r) for r in ok), key))
+    for r in ok:
+        if r.get("transcript"):
+            parts.append("Transcripción de %s: %s" % (r["name"], r["transcript"]))
     if bad:
         parts.append("Archivos adjuntos que no pude bajar (%d): %s." % (len(bad), "; ".join(
             "%s: %s%s" % (label(r), r.get("error") or "error", (" " + r["url"]) if r.get("url") else "")
