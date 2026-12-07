@@ -657,6 +657,21 @@ def set_original(conn: Any, rid: str, **fields: Optional[str]) -> None:
                  [fields[k] for k in keys] + [rid])
 
 
+def set_extra(conn: Any, rid: str, key: str, value: Any) -> None:
+    """Add one key to the card's extras_json (a JSON object), keeping the other keys."""
+    row = conn.execute("SELECT extras_json FROM requests WHERE id=?", (rid,)).fetchone()
+    if row is None:
+        return
+    try:
+        extra = json.loads(row["extras_json"]) if row["extras_json"] else {}
+    except ValueError:
+        extra = {}
+    if not isinstance(extra, dict):
+        extra = {}
+    extra[key] = value
+    conn.execute("UPDATE requests SET extras_json=? WHERE id=?", (json.dumps(extra, ensure_ascii=False), rid))
+
+
 def set_result(conn: Any, rid: str, result: Dict[str, Any]) -> bool:
     """Save the partial answers of a questions request that is still open."""
     cur = conn.execute(

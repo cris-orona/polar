@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from polar import alarm, blocks, db, followups
+from polar import alarm, blocks, db, followups, recipient
 from polar.tasks import OK_SUBTYPES, OWNER_DM, Tasks, _epoch, card_has_reader
 
 log = logging.getLogger("polar")
@@ -167,6 +167,7 @@ class Polar:
         thread = req.get("target_thread_ts")
         exact = req.get("reply_to_ts")
         found: Dict[str, Any] = {}
+        msgs: Optional[List[Dict[str, Any]]] = None
         try:
             if not (thread or exact):
                 raise _NoOriginal()  # a new message: there is nothing to quote
@@ -190,13 +191,18 @@ class Polar:
             pass
         except Exception as exc:
             log.warning("original fetch failed for %s: %s", req["id"], error_code(exc))
+        info: Optional[Dict[str, Any]] = None
         if not channel.startswith("D"):
             try:
-                found["orig_channel_name"] = self.user.conversations_info(
-                    channel=channel)["channel"]["name"]
+                info = self.user.conversations_info(channel=channel)["channel"]
+                found["orig_channel_name"] = info["name"]
             except Exception as exc:
                 log.warning("channel name failed for %s: %s", req["id"], error_code(exc))
         db.set_original(self.conn, req["id"], **found)
+        if req["kind"] == "reply":
+            who = recipient.resolve(self.user, req, self.owner_id, msgs, info)
+            if who:
+                db.set_extra(self.conn, req["id"], "recipient", who)
 
     def _display_name(self, msg: Dict[str, Any]) -> Optional[str]:
         uid = msg.get("user")
