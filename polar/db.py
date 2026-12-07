@@ -162,9 +162,17 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def prod_data_dir() -> Path:
+    return Path.home() / "polar-slack" / "data"
+
+
 def data_dir() -> Path:
     env = os.environ.get("POLAR_DATA_DIR")
-    return Path(env).expanduser() if env else Path.home() / "polar-slack" / "data"
+    path = Path(env).expanduser() if env else prod_data_dir()
+    # Under pytest the live data directory is off limits: a test that reaches it would write to the live Polar.
+    if "PYTEST_CURRENT_TEST" in os.environ and path.resolve() == prod_data_dir().resolve():
+        raise RuntimeError("a test reached the production data directory %s; set POLAR_DATA_DIR" % path)
+    return path
 
 
 def db_path() -> Path:

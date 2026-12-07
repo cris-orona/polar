@@ -118,6 +118,13 @@ def decision_id(conn):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_data_dir(monkeypatch, tmp_path_factory):
+    """Every test gets its own empty data directory, so none can reach the live polar.db.
+    A test that needs a known directory sets POLAR_DATA_DIR again."""
+    monkeypatch.setenv("POLAR_DATA_DIR", str(tmp_path_factory.mktemp("polar-data")))
+
+
+@pytest.fixture(autouse=True)
 def _no_real_token_files(monkeypatch, tmp_path_factory):
     # Keep tests away from a real ~/.config/polar.
     monkeypatch.setenv("POLAR_TOKEN_DIR", str(tmp_path_factory.mktemp("no-tokens")))
