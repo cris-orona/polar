@@ -1,6 +1,7 @@
 """The web action `respond`: one «Responder» answer on any card, off until POLAR_RESPOND=on."""
 import json
 import threading
+import time
 
 import pytest
 
@@ -253,3 +254,58 @@ def test_owner_note_keeps_a_result_that_changed(conn):
     db.add_owner_note(conn, rid, "dos")
     res = db.get(conn, rid)["result"]
     assert res["option"] == "a" and res["x"] == 1 and [n["text"] for n in res["owner_notes"]] == ["uno", "dos"]
+
+
+def test_closed_desk_card_stores_notes_without_bus(web, polar, conn, fake_bus):
+    rid = decision(conn, "release-desk b251")
+    shown(polar, rid)
+    polar.on_choose(polar.owner_id, rid, "a")
+    code, out = act(web, rid, "respond", note="primero")
+    assert (code, out) == (200, {"ok": True, "status": webapi.DESK_NOTE_STATUS})
+    assert "próxima revisión" in out["status"] and "10 minutos" in out["status"]
+    assert act(web, rid, "respond", note="segundo")[0] == 200
+    res = db.get(conn, rid)["result"]
+    assert [n["text"] for n in res["owner_notes"]] == ["primero", "segundo"] and res["option"] == "a"
+    assert not fake_bus.exists()
+    assert act(web, rid, "respond")[0] == 400
+
+
+def test_status_and_list_print_owner_notes(capsys, monkeypatch, tmp_path):
+    from polar import cli
+    monkeypatch.setenv("POLAR_DATA_DIR", str(tmp_path))
+    c = db.connect()
+    rid = decision(c, "release-desk owner-steps")
+    plain = decision(c, "release-desk b1")
+    db.add_owner_note(c, rid, "una nota")
+    assert cli.main(["status", rid]) == 0
+    assert json.loads(capsys.readouterr().out)["owner_notes"][0]["text"] == "una nota"
+    assert cli.main(["status", plain]) == 0
+    assert "owner_notes" not in json.loads(capsys.readouterr().out)
+    assert cli.main(["list"]) == 0
+    rows = {r["id"]: r for r in map(json.loads, capsys.readouterr().out.splitlines())}
+    assert rows[rid]["owner_notes"][0]["text"] == "una nota" and "owner_notes" not in rows[plain]
+
+
+def _age_card(conn, rid, days):
+    old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+    conn.execute("UPDATE requests SET created_at=? WHERE id=?", (old, rid))
+
+
+def test_desk_card_inside_the_window_takes_the_note(web, polar, conn, fake_bus):
+    rid = decision(conn, "release-desk b251")
+    shown(polar, rid)
+    polar.on_choose(polar.owner_id, rid, "a")
+    _age_card(conn, rid, 1.9)
+    assert act(web, rid, "respond", note="aún vale")[0] == 200
+    assert len(db.get(conn, rid)["result"]["owner_notes"]) == 1
+
+
+def test_desk_card_older_than_the_window_is_409(web, polar, conn, fake_bus):
+    rid = decision(conn, "release-desk owner-steps")
+    shown(polar, rid)
+    polar.on_choose(polar.owner_id, rid, "a")
+    _age_card(conn, rid, 2.1)
+    code, out = act(web, rid, "respond", note="tarde")
+    assert code == 409 and out["error"] == webapi.DESK_OLD_CARD and "más de 2 días" in out["error"]
+    assert "owner_notes" not in db.get(conn, rid)["result"]
+    assert not fake_bus.exists()

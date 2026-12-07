@@ -408,6 +408,16 @@ def _respond(polar: Polar, req: Dict[str, Any], body: Dict[str, Any]) -> None:
         raise _Moved(note)
 
 
+# The release desk watches 3 days: it reads `polar list --since <3 days>`, a filter on `created_at`
+# (db.list_requests) that a note does not change. Polar stops 1 day earlier, so that the desk still sees the card for
+# at least 1 day after the note, even when it is busy for a while.
+DESK_WINDOW_DAYS = 2
+DESK_OLD_CARD = ("Esta tarjeta de la mesa tiene más de 2 días y la mesa ya no la revisa. "
+                 "Escribe la nota en una tarjeta reciente de la mesa.")
+DESK_NOTE_STATUS = ("Nota guardada. La mesa de liberación la lee en su próxima revisión "
+                    "(máximo 10 minutos).")
+
+
 def _bus_bin() -> str:
     return os.environ.get("AGENT_BUS_BIN") or os.path.join(os.path.expanduser("~"), ".local/bin/agent-bus")
 
@@ -433,6 +443,13 @@ def _respond_closed(polar: Polar, req: Dict[str, Any], body: Dict[str, Any]) -> 
         if not note:
             raise ActionError("Escribe una nota.", 400)
         sid, place = _session_of(req)
+        if not sid and (req.get("requester") or "").startswith("release-desk"):
+            # The release desk has no session id: it reads the note from «polar status» at its next tick.
+            cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - DESK_WINDOW_DAYS * 86400))
+            if (req.get("created_at") or "") < cutoff:
+                raise ActionError(DESK_OLD_CARD, 409)
+            db.add_owner_note(polar.conn, rid, note)
+            return 200, {"ok": True, "status": DESK_NOTE_STATUS}
         if not sid:
             raise ActionError("Esta tarjeta no tiene agente.", 409)
     except ActionError as exc:
