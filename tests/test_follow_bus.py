@@ -385,3 +385,48 @@ def test_revival_clears_finished_at(tk, sh):
     sh.live = ["task-w1111111"]
     tk.follow_bus(force=True)
     assert (tk.get(tid)["status"], tk.get(tid)["finished_at"]) == ("running", None)
+
+
+def test_short_id_prefix_resolves_and_ambiguous_does_not():
+    from polar.tasks import resolve_session
+    rows = {r["session_id"]: r for r in [row("c65fd839-aaaa"), row("366c92eb-bbbb"), row("366c92eb-cccc")]}
+    assert resolve_session(rows, "c65fd839")["session_id"] == "c65fd839-aaaa"
+    assert resolve_session(rows, "366c92eb") is None  # two rows start with it
+    assert resolve_session(rows, "c65fd8") is None  # shorter than 8
+
+
+def _routed(tk, sid, done=1):
+    tid = tk._insert("task", "routed", "t", "x", "D1", "1.1", "1.1")
+    tk.update(tid, route_done=done, match_session=sid, status_ts="9.9")
+    old(tk, tid)
+    return tid
+
+
+def test_routed_short_id_closed_chain_end_done_and_normalized(tk, sh):
+    tid = _routed(tk, "c65fd839")
+    sh.rows = [row("c65fd839-aaaa", "closed", tmux="task-old"), row("zz-2", "closed", handoff_from="c65fd839-aaaa")]
+    tk.follow_bus(force=True)
+    assert tk.get(tid)["status"] == "done"
+
+
+def test_routed_chain_end_parked_goes_parked(tk, sh):
+    tid = _routed(tk, "m1")
+    sh.rows = [row("m1", "closed"), row("m2", "parked", handoff_from="m1")]
+    tk.follow_bus(force=True)
+    assert tk.get(tid)["status"] == "parked"
+
+
+def test_routed_chain_end_live_goes_running(tk, sh):
+    tid = _routed(tk, "m1")
+    sh.rows = [row("m1", "closed"), row("m2", "live", tmux="task-w1", handoff_from="m1")]
+    sh.live = ["task-w1"]
+    tk.follow_bus(force=True)
+    t = tk.get(tid)
+    assert (t["status"], t["session_id"]) == ("running", "m2")
+
+
+def test_routed_not_done_parked_unchanged(tk, sh):
+    tid = _routed(tk, "m1", done=0)
+    sh.rows = [row("m1", "parked")]
+    tk.follow_bus(force=True)
+    assert tk.get(tid)["status"] == "routed"

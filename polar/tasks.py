@@ -1519,9 +1519,9 @@ class Tasks:
             if ended is not None and time.time() - ended < CLOSE_GRACE:
                 return None  # an ended_at that does not parse counts as old: the task must not run for ever
             new = "done"
-        elif st == "running" and state == "parked":
+        elif st in ("running", "routed") and state == "parked":
             new, text = "parked", PARKED_LINE
-        elif st in ("running", "parked") and up:
+        elif st in ("running", "parked", "routed") and up:
             if st == "parked":
                 new, text = "running", "▶️ Corre otra vez."
             if row["tmux"] != t.get("tmux") or row["session_id"] != t.get("session_id"):
@@ -1529,6 +1529,10 @@ class Tasks:
                 fields.update(tmux=row["tmux"], session_id=row["session_id"])
         if new == st and not fields:
             return None
+        if st == "routed" and row["session_id"] != sid and str(row["session_id"]) != str(t.get("match_session")):
+            full = canonical_session(bus, sid)
+            if full:
+                fields["match_session"] = full  # a short id on the task becomes the full bus id
         if new == "done" and st != "done":
             if st != "routed":
                 text = self.done_text(t)
@@ -2084,10 +2088,23 @@ def parse_iso(v: Any) -> Optional[float]:
     return d.timestamp()
 
 
+def canonical_session(rows: Dict[str, Dict[str, Any]], sid: Optional[str]) -> Optional[str]:
+    """The bus key of `sid`: the exact key, or the one key that starts with `sid` (at least 8 chars), else None."""
+    if not sid:
+        return None
+    if sid in rows:
+        return sid
+    if len(sid) < 8:
+        return None
+    hits = [k for k in rows if str(k).startswith(sid)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def resolve_session(rows: Dict[str, Dict[str, Any]], sid: Optional[str]) -> Optional[Dict[str, Any]]:
     """The newest successor of session `sid` (a handoff or a wake makes a new row with handoff_from = the old id),
     or the row itself, or None when the bus does not know it."""
-    if not sid or sid not in rows:
+    sid = canonical_session(rows, sid)
+    if not sid:
         return None
     kids: Dict[str, List[Dict[str, Any]]] = {}
     for r in rows.values():
