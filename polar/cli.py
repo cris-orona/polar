@@ -256,6 +256,8 @@ def build_parser() -> argparse.ArgumentParser:
     ho.add_argument("--title", required=True)
     ho.add_argument("--text-file", required=True, help="the step; - reads stdin")
     ho.add_argument("--requester", required=True, help='"<session id> <tmux name>" of the asking session')
+    ho.add_argument("--approved", default="", metavar="CARD:OPTION",
+                    help="a decision card of this session where the owner chose OPTION: the step may write once")
 
     td = sub.add_parser("task-done", help="the laptop tab of task <id> closed")
     td.add_argument("id")
@@ -794,7 +796,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not text.strip():
                 print("polar: empty handoff text", file=sys.stderr)
                 return 2
-            tid = Tasks(db.connect(), None, "").create_handoff(args.title, text, args.requester)
+            try:
+                tid = Tasks(db.connect(), None, "").create_handoff(args.title, text, args.requester, args.approved)
+            except ValueError as e:
+                print("polar: " + str(e), file=sys.stderr)
+                return 2
             _out({"id": tid, "where": "laptop", "status": "queued"})
             return 0 if tid else 1
         if args.cmd == "task-done":

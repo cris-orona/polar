@@ -332,6 +332,7 @@ def default_sh(argv: List[str], timeout: float = 15) -> Tuple[Optional[int], str
 
 
 HANDOFF_SID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")  # a Claude session id in --requester
+HANDOFF_APPROVAL_DAYS = 7  # an approval card older than this does not open a write step of a handoff
 
 
 class Tasks:
@@ -653,16 +654,58 @@ class Tasks:
                               "Si falta algo, escribe aquí y lo paso a la sesión.")
         return True
 
-    def create_handoff(self, title: str, text: str, requester: str) -> Optional[str]:
+    def approved_step(self, approved: str, sid: str) -> Dict[str, str]:
+        """Checks `<card id>:<option key>` for a handoff: the card is a decision of the asking session (or of a
+        session it continues), the owner chose that option, and the card is not older than HANDOFF_APPROVAL_DAYS.
+        Raises ValueError with the reason. Without this, the laptop session must ask again (2026-12-07: the owner
+        approved a WhatsApp message on a card and had to approve it a second time)."""
+        rid, _, key = (approved or "").partition(":")
+        rid, key = rid.strip(), key.strip()
+        if not rid or not key:
+            raise ValueError("--approved needs <card id>:<option key>")
+        if not sid:
+            raise ValueError("--approved needs a session id in --requester")
+        req = db.get(self.conn, rid)
+        if not req:
+            raise ValueError("card %s not found" % rid)
+        if req.get("kind") != "decision":
+            raise ValueError("card %s is not a decision" % rid)
+        chosen = (req.get("result") or {}).get("option")
+        if req.get("status") != "chosen" or chosen != key:
+            raise ValueError("card %s: the owner did not choose «%s» (status %s, option %s)"
+                             % (rid, key, req.get("status"), chosen))
+        owner = ((req.get("requester") or "").split() or [""])[0]
+        if not HANDOFF_SID.fullmatch(owner) or sid not in db.lineage(owner):
+            raise ValueError("card %s belongs to another session" % rid)
+        decided = req.get("decided_at") or ""
+        limit = (datetime.now(timezone.utc) - timedelta(days=HANDOFF_APPROVAL_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if decided < limit:
+            raise ValueError("card %s was decided more than %d days ago" % (rid, HANDOFF_APPROVAL_DAYS))
+        if (req.get("result") or {}).get("handoff"):
+            raise ValueError("card %s already opened handoff %s" % (rid, req["result"]["handoff"]))
+        label = next((o.get("label") or key for o in (req.get("options") or []) if o.get("key") == key), key)
+        return {"id": rid, "title": req.get("title") or "", "label": label}
+
+    def create_handoff(self, title: str, text: str, requester: str, approved: str = "") -> Optional[str]:
         """A server session hands one step to a new laptop session (browser, laptop-only MCP). Only the laptop
-        claims it (where_hint laptop-only: launch_queued never starts it on the server)."""
+        claims it (where_hint laptop-only: launch_queued never starts it on the server). With `approved`
+        (`<card id>:<option key>`, checked by approved_step) the step may write what the text asks, once: the card keeps the task id in result.handoff, and a second
+        handoff with the same card is refused."""
         parts = (requester or "").split()
         sid = parts[0] if parts and HANDOFF_SID.fullmatch(parts[0]) else ""
         back = parts[1] if len(parts) > 1 else ""
-        body = ("[Paso delegado por una sesión del servidor%s] %s\n\n"
-                "Haz solo lecturas y revisiones (navegador, MCP de la laptop). No mandes mensajes, no envíes "
-                "formularios y no cambies datos; si hace falta, pídelo al dueño con polar ask. " % (
-                    " (" + back + ")" if back else "", text.strip()))
+        if approved:
+            ok = self.approved_step(approved, sid)
+            rule = ("El dueño ya aprobó este paso en la tarjeta «%s» (%s), opción «%s». Haz las escrituras que pide "
+                    "el texto (un mensaje, un formulario, un cambio), tal como están escritas y una sola vez; no "
+                    "pidas otra aprobación. Cualquier otra escritura, o un texto distinto del aprobado, pídelo al "
+                    "dueño con polar ask. Guarda una captura de lo que hiciste. "
+                    % (ok["title"], ok["id"], ok["label"]))
+        else:
+            rule = ("Haz solo lecturas y revisiones (navegador, MCP de la laptop). No mandes mensajes, no envíes "
+                    "formularios y no cambies datos; si hace falta, pídelo al dueño con polar ask. ")
+        body = "[Paso delegado por una sesión del servidor%s] %s\n\n%s" % (
+            " (" + back + ")" if back else "", text.strip(), rule)
         if sid:
             # By session id, not by tmux name: agent-bus resumes a parked or closed session under a new name
             # (task-w<sid8>), and it follows a handoff successor. The tmux name is only a hint (--place).
@@ -677,9 +720,21 @@ class Tasks:
             body += ("Al terminar, manda el resultado (máx. 15 líneas) a esa sesión: "
                      "printf '%s' '<resultado>' | ~/.local/bin/herdr-deliver --tmux " + back + " - ; "
                      "luego termina con /exit.")
-        return self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", None,
-                            where_hint="laptop-only", requester=requester or None,
-                            area=self.area_of_session(sid))  # the helper works in the folder of the asker
+        if approved:
+            # Claim the card before the task exists: of two handoffs with the same card, only one gets a task.
+            claim = "pending-" + uuid.uuid4().hex[:8]
+            got = self.conn.execute(
+                "UPDATE requests SET result_json=json_set(COALESCE(result_json,'{}'),'$.handoff',?) WHERE id=?"
+                " AND json_extract(COALESCE(result_json,'{}'),'$.handoff') IS NULL", (claim, ok["id"]))
+            if got.rowcount != 1:
+                raise ValueError("card %s already opened a handoff" % ok["id"])
+        tid = self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", None,
+                           where_hint="laptop-only", requester=requester or None,
+                           area=self.area_of_session(sid))  # the helper works in the folder of the asker
+        if approved:
+            self.conn.execute("UPDATE requests SET result_json=json_set(result_json,'$.handoff',?) WHERE id=?",
+                              (tid or "failed", ok["id"]))
+        return tid
 
     def create_agent_task(self, channel: str, thread_ts: str, text: str,
                           where: str = DEFAULT_WHERE, msg_ts: Optional[str] = None) -> Optional[str]:

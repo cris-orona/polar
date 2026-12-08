@@ -652,6 +652,65 @@ def test_handoff_fallback_printf_keeps_result(env, tk):
     assert "printf '%s' '<resultado>'" in text  # '%%s' printed a literal %s and dropped the result
 
 
+def _approved_card(tk, requester, status="chosen", option="ambos", kind="decision", decided="now"):
+    from polar import db as pdb
+    from datetime import datetime, timedelta, timezone
+    rid = pdb.create_request(tk.conn, "decision", "Unir PRs y avisar por WhatsApp", "c", requester,
+                             options=[{"key": "ambos", "label": "Unir y mandar"}, {"key": "no", "label": "No"}])
+    when = datetime.now(timezone.utc) - (timedelta(days=9) if decided == "old" else timedelta(minutes=5))
+    tk.conn.execute("UPDATE requests SET kind=?, status=?, result_json=?, decided_at=? WHERE id=?",
+                    (kind, status, '{"option": "%s", "src": "web"}' % option, when.strftime("%Y-%m-%dT%H:%M:%SZ"), rid))
+    return rid
+
+
+def test_handoff_approved_opens_the_write_step(env, tk, monkeypatch):
+    """2026-12-07: the owner approved a WhatsApp message on a card, the handoff said «no mandes mensajes», and he
+    had to approve it again. --approved <card>:<option> carries the approval to the laptop session."""
+    from polar import db as pdb
+    sid = "13a148ef-0000-4000-8000-000000000001"
+    monkeypatch.setattr(pdb, "lineage", lambda s, budget=None: [s])
+    rid = _approved_card(tk, sid + " task-w13a148ef")
+    tid = tk.create_handoff("WhatsApp", "Manda este texto al grupo de ventas", sid + " task-w13a148ef",
+                            rid + ":ambos")
+    text = tk.conn.execute("SELECT text FROM tasks WHERE id=?", (tid,)).fetchone()["text"]
+    assert "ya aprobó" in text and rid in text and "Unir y mandar" in text
+    assert "No mandes mensajes" not in text
+    assert pdb.get(tk.conn, rid)["result"]["handoff"] == tid
+    with pytest.raises(ValueError):  # one approval opens one write step
+        tk.create_handoff("WhatsApp otra vez", "Manda otro texto", sid + " task-w13a148ef", rid + ":ambos")
+    plain = tk.create_handoff("Mira", "Lee", sid + " task-w13a148ef")
+    assert "No mandes mensajes" in tk.conn.execute("SELECT text FROM tasks WHERE id=?", (plain,)).fetchone()["text"]
+
+
+def test_handoff_approved_takes_a_successor_session(env, tk, monkeypatch):
+    from polar import db as pdb
+    old, new = "13a148ef-0000-4000-8000-000000000001", "23a148ef-0000-4000-8000-000000000002"
+    monkeypatch.setattr(pdb, "lineage", lambda s, budget=None: [old, new] if s == old else [s])
+    rid = _approved_card(tk, old + " task-w13a148ef")
+    assert tk.create_handoff("W", "Manda", new + " task-w23a148ef", rid + ":ambos")
+
+
+@pytest.mark.parametrize("case", ["other-option", "not-chosen", "not-decision", "other-session", "old", "missing",
+                                  "no-sid", "bad-format"])
+def test_handoff_approved_refuses(env, tk, monkeypatch, case):
+    from polar import db as pdb
+    sid = "13a148ef-0000-4000-8000-000000000001"
+    other = "33a148ef-0000-4000-8000-000000000003"
+    monkeypatch.setattr(pdb, "lineage", lambda s, budget=None: [s])
+    owner = other if case == "other-session" else sid
+    rid = _approved_card(tk, owner + " task-x",
+                         status="shown" if case == "not-chosen" else "chosen",
+                         kind="questions" if case == "not-decision" else "decision",
+                         decided="old" if case == "old" else "now")
+    approved = {"other-option": rid + ":no", "missing": "ffffffffffff:ambos", "bad-format": rid}.get(case,
+                                                                                                    rid + ":ambos")
+    requester = "abc task-x" if case == "no-sid" else sid + " task-x"
+    before = tk.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+    with pytest.raises(ValueError):
+        tk.create_handoff("W", "Manda", requester, approved)
+    assert tk.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == before
+
+
 # -- watchdog over coord-tick ---------------------------------------------------------------------------
 def _posts(bot):
     return [kw["text"] for m, kw in bot.calls if m == "chat_postMessage"]
