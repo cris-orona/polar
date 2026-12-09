@@ -228,6 +228,10 @@ def build_parser() -> argparse.ArgumentParser:
     ts_.add_argument("--reason", default="")
     ts_.add_argument("--where", choices=["laptop", "server"], default="server",
                      help="where a new session runs: server (default, at once) or laptop (with grace; browser or local Supabase)")
+    ts_.add_argument("--tier", choices=["routine", "build"], default=None,
+                     help="the kind of work: routine (answer, look up, read data, card, report) starts on Sonnet; "
+                          "build (code, migration, design, money or permission logic, production step, unclear scope) "
+                          "on Opus. Not given: as before (Opus)")
     ts_.add_argument("--area", choices=["work", "personal"], default=None,
                      help="the folder of a new session: work (~/work) or personal (~/personal: not team "
                           "work, so the team memory does not read it). Not given: work for --none, the area "
@@ -770,7 +774,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _out(rows)
             else:
                 for r in rows:
-                    print("%s  %-8s %s  %s" % (r["id"], r["status"], r["tmux"] or "-", r["title"]))
+                    print("%s  %-8s %-7s %s  %s" % (r["id"], r["status"], r["tier"] or "-", r["tmux"] or "-", r["title"]))
             return 0
         if args.cmd == "follow-bus":
             from polar.tasks import Tasks
@@ -824,7 +828,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise ValueError("--match needs --label and --confidence")
             ok = Tasks(db.connect(), None, "").triage_set(
                 args.id, None if args.none else args.match, args.label, args.confidence or "", args.reason, args.where,
-                args.area)
+                args.area, args.tier)
             _out({"id": args.id, "set": ok})
             return 0 if ok else 1
         if args.cmd == "routes":

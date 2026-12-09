@@ -376,3 +376,69 @@ def test_an_old_database_gets_the_area_column_with_work(tmp_path):
     raw.close()
     conn = db.connect(path)
     assert conn.execute("SELECT area FROM tasks WHERE id='t-old'").fetchone()["area"] == "work"
+
+
+# -- tier: routine starts on Sonnet, build on Opus (set by the router in triage) --------------------------------
+def test_tier_stored_and_validated(tk):
+    a = new_task(tk)
+    assert not tk.triage_set(a, None, tier="huge")  # refused, and the task stays in triage
+    assert tk.get(a)["status"] == "triage" and tk.get(a)["tier"] is None
+    assert tk.triage_set(a, None, tier="routine")
+    assert tk.get(a)["tier"] == "routine"
+    b = new_task_text(tk, "otro")
+    assert tk.triage_set(b, "S1", "tab 3", "high", "r", tier="build")  # a match stores it too
+    assert tk.get(b)["tier"] == "build"
+    c = new_task_text(tk, "otro mas")
+    assert tk.triage_set(c, None)
+    assert tk.get(c)["tier"] is None
+
+
+def test_cli_triage_set_tier(bot, sh, capsys):
+    tk = Tasks(db.connect(), bot, OWNER, sh=sh)
+    a = new_task(tk)
+    assert cli.main(["triage-set", a, "--none", "--tier", "routine"]) == 0
+    capsys.readouterr()
+    assert cli.main(["queue", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["tier"] == "routine"
+    b = new_task_text(tk, "uno mas")
+    with pytest.raises(SystemExit):  # argparse refuses any other value
+        cli.main(["triage-set", b, "--none", "--tier", "huge"])
+    assert tk.get(b)["status"] == "triage"
+    assert cli.main(["tasks", "--json"]) == 0
+    rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows[a]["tier"] == "routine" and rows[b]["tier"] is None
+
+
+def test_routine_launch_passes_tier_and_adds_the_line(tk, sh, tmp_path):
+    a = new_task(tk)
+    assert tk.triage_set(a, None, where="server", tier="routine")
+    tk.tick()
+    row = tk.get(a)
+    assert row["status"] == "running"
+    assert sh.of("start-flag")[0][2:] == ["--session", row["session_id"], "--text=" + row["text"], "--tier", "routine"]
+    brief = (tmp_path / "data/briefs" / (row["tmux"] + ".txt")).read_text()
+    assert "triaged as routine and runs on Sonnet" in brief and "[opus: <reason>]" in brief
+
+
+def test_build_and_no_tier_launch_as_before(tk, sh, tmp_path):
+    a = new_task(tk)
+    assert tk.triage_set(a, None, where="server", tier="build")
+    b = new_task_text(tk, "sin nivel")
+    assert tk.triage_set(b, None, where="server")
+    tk.tick()
+    tk.tick()
+    calls = sh.of("start-flag")
+    assert calls[0][5:] == ["--tier", "build"] and len(calls[1]) == 5  # no tier: the old command line
+    for tid in (a, b):
+        row = tk.get(tid)
+        brief = (tmp_path / "data/briefs" / (row["tmux"] + ".txt")).read_text()
+        assert "triaged as routine" not in brief
+    assert all("--model opus " in c[-1] for c in sh.of("new-session"))  # the default fake bus answers opus
+
+
+def test_routine_launch_without_a_bus_answer_falls_back_to_opus(tk, sh):
+    sh.start_flag = (1, "usage: agent-bus ...")
+    a = new_task(tk)
+    assert tk.triage_set(a, None, where="server", tier="routine")
+    tk.tick()
+    assert sh.of("new-session")[0][-1].count("--model opus ") == 1

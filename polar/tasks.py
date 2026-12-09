@@ -196,6 +196,7 @@ def fill_thread(template: str, thread: Optional[str], **kw: Any) -> str:
 
 
 MODEL_FLAG_RE = re.compile(r"--model ([A-Za-z0-9._:\[\]-]+)")
+TIERS = ("routine", "build")  # the router's answer on the kind of work: routine starts on Sonnet, build on Opus
 START_FALLBACK = "--model opus "  # the bus did not answer: never start with no flag (see start_model_flag)
 
 
@@ -243,6 +244,13 @@ BRIEF = (
     "Example: `Resultado: Sí, podemos continuar. Todos los agentes están en la cuenta de trabajo y ninguno está "
     "detenido por límite.` "
     "Put documents and artifacts as links (PR, Wiki, claude.ai artifact) or --file for a PDF; never only a local path."
+)
+
+# Added to the brief of a task the router triaged as routine (it starts on Sonnet).
+ROUTINE_LINE = (
+    " This task was triaged as routine and runs on Sonnet. If it needs a code change, a migration, or money or "
+    "permission logic, give that part to a subagent whose description has an `[opus: <reason>]` tag, and say in "
+    "the report that the task was not routine."
 )
 
 
@@ -1314,22 +1322,28 @@ class Tasks:
 
     # -- triage: does the task belong to an existing session? ----------------
     def triage_set(self, tid: str, match: Optional[str], label: str = "", confidence: str = "",
-                   reason: str = "", where: str = DEFAULT_WHERE, area: Optional[str] = None) -> bool:
+                   reason: str = "", where: str = DEFAULT_WHERE, area: Optional[str] = None,
+                   tier: Optional[str] = None) -> bool:
         """The laptop router answers. `match=None` means a new session. Only a `triage` task accepts it.
         `where` says where a new session runs: `laptop` (default, with grace) or `server` (no grace). `area` says in
         which folder (AREAS) a new session starts. None: DEFAULT_AREA for a new session, the area of the matched
-        session for a match (the matched session already works in its folder)."""
+        session for a match (the matched session already works in its folder). `tier` (routine or build, None = not
+        set) picks the start model of a new session in the bus (`start-flag --tier`); any other value is refused."""
+        if tier is not None and tier not in TIERS:
+            return False
         t = self.get(tid)
         if not t or t["status"] != "triage":
             return False
         if where not in WHERE_VALUES or (area is not None and area not in AREAS):
             return False
         if not match or confidence not in ("high", "medium"):
-            self.update(tid, status="queued", queue_notified=0, where_hint=where, area=area or DEFAULT_AREA)
+            self.update(tid, status="queued", queue_notified=0, where_hint=where, area=area or DEFAULT_AREA,
+                        tier=tier)
             return True
         # The area stays on a match too: «No, sesión nueva» or a failed route opens a new session in that folder.
         self.update(tid, status="matched", where_hint=where, match_session=match, match_label=label[:80],
-                    match_reason=reason[:160], match_conf=confidence, area=area or self.area_of_session(match))
+                    match_reason=reason[:160], match_conf=confidence, area=area or self.area_of_session(match),
+                    tier=tier)
         return True
 
     def process_triage(self) -> None:
@@ -1668,7 +1682,8 @@ class Tasks:
         work.mkdir(parents=True, exist_ok=True)
         self.ensure_trust(work)
         sid = str(uuid.uuid4())
-        brief = fill_thread(BRIEF, t["thread_ts"], id=t["id"], text=t["text"],
+        brief = fill_thread(BRIEF + (ROUTINE_LINE if t.get("tier") == "routine" else ""), t["thread_ts"],
+                            id=t["id"], text=t["text"],
                             channel=OWNER_DM, session=sid,
                             polar_bin=POLAR_BIN, where=SERVER_NAME or "a headless server",
                             extra_rules=_extra_rules())
@@ -1679,7 +1694,7 @@ class Tasks:
         path_env = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin",
                                     "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
         extra = os.environ.get("POLAR_CLAUDE_ARGS", "--permission-mode auto")  # same mode as laptop sessions
-        flag = self.start_model_flag(sid, t.get("text") or "")  # the bus holds the rule and records the choice
+        flag = self.start_model_flag(sid, t.get("text") or "", t.get("tier"))  # the bus holds the rule and records the choice
         cmd = "env PATH=%s POLAR_TASK_ID=%s POLAR_SESSION_ID=%s %s %s %s--session-id %s \"$(cat %s)\"" % (
             shlex.quote(path_env), t["id"], sid, shlex.quote(claude), extra, flag, sid,
             shlex.quote(str(bfile)))
@@ -1693,14 +1708,18 @@ class Tasks:
             t["title"], SERVER_LABEL, name))
         return True
 
-    def start_model_flag(self, sid: str, text: str) -> str:
+    def start_model_flag(self, sid: str, text: str, tier: Optional[str] = None) -> str:
         """The --model flag of a new task session. The rule lives in the bus (`agent-bus start-flag`): opus, fable
         for a hard task ([difícil], [dificil] or [fable] in `text`), env AGENT_TASK_MODEL wins (empty: no flag),
         opus while the weekly Fable limit is used up. The bus also records the choice for `sid`, so a handoff, a
         wake or a resume keeps it. No answer (old bus, timeout, odd text): `--model opus `, never no flag: without
-        one the session takes the default of ~/.claude/settings.json and may stop at a model-limit question."""
+        one the session takes the default of ~/.claude/settings.json and may stop at a model-limit question.
+        `tier` routine or build goes to the bus as `--tier`. An old bus ignores the option and gives opus, as before."""
+        cmd = [self.bus_bin(), "start-flag", "--session", sid, "--text=" + text]
+        if tier in TIERS:
+            cmd += ["--tier", tier]
         try:
-            rc, out = self.sh([self.bus_bin(), "start-flag", "--session", sid, "--text=" + text], BUS_START_TIMEOUT)
+            rc, out = self.sh(cmd, BUS_START_TIMEOUT)
         except Exception:  # noqa: BLE001 - the launch must not fail on the bus
             return START_FALLBACK
         return parse_model_flag(rc, out, START_FALLBACK)
@@ -1742,7 +1761,7 @@ class Tasks:
         # overflow: the server could not start it (slots full or low memory), so the laptop may take it even when
         # where_hint is server (coordination slice 6).
         # `cwd`: the folder of the new session, as ~/<name> (each machine has its own home).
-        return [dict(public_triage(t), where_hint=t.get("where_hint") or DEFAULT_WHERE,
+        return [dict(public_triage(t), tier=t.get("tier"), where_hint=t.get("where_hint") or DEFAULT_WHERE,
                      overflow=bool(t.get("queue_notified")), area=self.area_or_default(t),
                      cwd="~/" + AREAS[self.area_or_default(t)][1])
                 for t in self.rows("task", "queued")]
@@ -2114,7 +2133,7 @@ def validate_plan(raw: Any, n: int) -> Dict[str, Any]:
 
 def public_task(t: Dict[str, Any]) -> Dict[str, Any]:
     keys = ("id", "title", "status", "host", "tmux", "session_id", "thread_ts", "channel",
-            "created_at", "started_at", "finished_at")
+            "created_at", "started_at", "finished_at", "tier")
     d = {k: t.get(k) for k in keys}
     d["activity_at"] = t.get("updated_at")
     return d
