@@ -260,8 +260,9 @@ def build_parser() -> argparse.ArgumentParser:
     ho.add_argument("--title", required=True)
     ho.add_argument("--text-file", required=True, help="the step; - reads stdin")
     ho.add_argument("--requester", required=True, help='"<session id> <tmux name>" of the asking session')
-    ho.add_argument("--approved", default="", metavar="CARD:OPTION",
-                    help="a decision card of this session where the owner chose OPTION: the step may write once")
+    ho.add_argument("--approved", default="", metavar="CARD:KEY",
+                    help="the owner's approval, the step may write once: <decision>:<option he chose>, or "
+                         "<report>:next for the follow-up he started (next2 = the second of several)")
     ho.add_argument("--tier", choices=["routine", "build"], default=None,
                     help="routine (open a page, read, check, take a screenshot, send an approved text) starts on "
                          "Sonnet; build (code, design, money or permission logic, unclear scope) on Opus. "

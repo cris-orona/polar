@@ -730,6 +730,106 @@ def test_handoff_approved_refuses(env, tk, monkeypatch, case):
     assert tk.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == before
 
 
+SID = "13a148ef-0000-4000-8000-000000000001"
+
+
+def _report(tk, steps=("Poner el permiso en la laptop", "Medir otra vez", "Avisar a Ana"), requester=SID + " task-x"):
+    from polar import db as pdb
+    rid = pdb.create_request(tk.conn, "report", "Permiso de git", "c", requester, draft_text="Resultado: listo.",
+                             report={"next": list(steps)})
+    tk.conn.execute("UPDATE requests SET status='shown' WHERE id=?", (rid,))
+    return rid
+
+
+def _handoff_text(tk, tid):
+    return tk.conn.execute("SELECT text FROM tasks WHERE id=?", (tid,)).fetchone()["text"]
+
+
+def test_handoff_approved_by_a_started_follow_up(env, tk, polar, monkeypatch):
+    """2026-12-15: the owner started «Poner el mismo permiso de git en la laptop» on a report and had to approve the
+    same step again on a decision card. The press goes through Polar.on_next, as from Slack or the web."""
+    from polar import db as pdb
+    monkeypatch.setattr(pdb, "lineage", lambda s, budget=None: [s])
+    rid = _report(tk)
+    polar.on_next(polar.owner_id, rid, index=0)
+    tid = tk.create_handoff("Permiso", "Agrega la regla", SID + " task-x", rid + ":next")
+    text = _handoff_text(tk, tid)
+    assert "ya aprobó" in text and rid in text and "«Poner el permiso en la laptop»" in text
+    assert "Haz solo lecturas" not in text
+    assert "cubre solo lo que dice el seguimiento" in text and "siempre necesita una tarjeta" in text
+    assert "Su nota" not in text
+    res = pdb.get(tk.conn, rid)["result"]
+    assert res["handoff_next1"] == tid and res["via"] == "next"
+    for key in (":next", ":next1"):  # one follow-up opens one write step
+        with pytest.raises(ValueError, match="already opened"):
+            tk.create_handoff("Otra vez", "Agrega otra regla", SID + " task-x", rid + key)
+
+
+def test_handoff_several_follow_ups_each_open_one_step(env, tk, polar, monkeypatch):
+    """The number is the place in the list that the session got («1) A 2) B»), not the place in the report."""
+    from polar import db as pdb
+    monkeypatch.setattr(pdb, "lineage", lambda s, budget=None: [s])
+    rid = _report(tk)
+    polar.on_next(polar.owner_id, rid, indexes=[1, 2], respond={"respond_summary": "x", "respond_note": "Sin tocar staging"})
+    with pytest.raises(ValueError, match="started 2 follow-ups"):
+        tk.create_handoff("P", "Hazlo", SID + " task-x", rid + ":next")
+    with pytest.raises(ValueError, match="only 2"):
+        tk.create_handoff("P", "Hazlo", SID + " task-x", rid + ":next3")
+    one = tk.create_handoff("Medir", "Mide", SID + " task-x", rid + ":next1")
+    two = tk.create_handoff("Avisar", "Avisa", SID + " task-x", rid + ":next2")
+    assert "«Medir otra vez»" in _handoff_text(tk, one) and "«Avisar a Ana»" in _handoff_text(tk, two)
+    assert "Su nota, que manda sobre el texto: «Sin tocar staging»" in _handoff_text(tk, one)
+    res = pdb.get(tk.conn, rid)["result"]
+    assert (res["handoff_next1"], res["handoff_next2"]) == (one, two)
+
+
+@pytest.mark.parametrize("case", ["only-suggested", "ok", "typed-changes", "other-session", "old", "option-key",
+                                  "next4", "replaced"])
+def test_handoff_follow_up_refuses(env, tk, polar, monkeypatch, case):
+    from polar import db as pdb
+    monkeypatch.setattr(pdb, "lineage", lambda s, budget=None: [s])
+    rid = _report(tk, requester=("33a148ef-0000-4000-8000-000000000003" if case == "other-session" else SID) + " task-x")
+    if case == "ok":
+        polar.on_choose(polar.owner_id, rid, "ok")
+    elif case == "typed-changes":
+        polar._to_revise(rid, "Poner el permiso en la laptop")
+    elif case != "only-suggested":
+        polar.on_next(polar.owner_id, rid, index=0)
+        assert pdb.get(tk.conn, rid)["status"] == "revise"
+    if case == "old":
+        tk.conn.execute("UPDATE requests SET decided_at='2026-01-01T00:00:00Z' WHERE id=?", (rid,))
+    if case == "replaced":
+        tk.conn.execute("UPDATE requests SET status='replaced' WHERE id=?", (rid,))
+    key = {"option-key": ":poner", "next4": ":next4"}.get(case, ":next")
+    before = tk.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+    with pytest.raises(ValueError):
+        tk.create_handoff("P", "Hazlo", SID + " task-x", rid + key)
+    assert tk.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == before
+
+
+def test_handoff_approval_is_free_again_when_no_task_was_created(env, tk, polar, monkeypatch):
+    from polar import db as pdb
+    monkeypatch.setattr(pdb, "lineage", lambda s, budget=None: [s])
+    rid = _report(tk)
+    polar.on_next(polar.owner_id, rid, index=0)
+    with monkeypatch.context() as m:
+        m.setattr(tk, "_insert", lambda *a, **kw: None)
+        assert tk.create_handoff("P", "Hazlo", SID + " task-x", rid + ":next") is None
+    assert tk.create_handoff("P", "Hazlo", SID + " task-x", rid + ":next")
+
+
+def test_outcome_line_of_a_follow_up_does_not_ask_for_a_new_card(env, tk, polar):
+    """`--replaces` would close the report, and then the approval of the follow-up does not count."""
+    from polar import db as pdb
+    from polar.tasks import outcome_line
+    rid, other = _report(tk), _report(tk)
+    polar.on_next(polar.owner_id, rid, index=0)
+    polar._to_revise(other, "Más corto")
+    line = outcome_line(pdb.get(tk.conn, rid))
+    assert "--replaces" not in line and "Poner el permiso en la laptop" in line and rid + ":next" in line
+    assert "--replaces " + other in outcome_line(pdb.get(tk.conn, other))
+
+
 # -- watchdog over coord-tick ---------------------------------------------------------------------------
 def _posts(bot):
     return [kw["text"] for m, kw in bot.calls if m == "chat_postMessage"]

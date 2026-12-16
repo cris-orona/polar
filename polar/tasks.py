@@ -340,6 +340,7 @@ def default_sh(argv: List[str], timeout: float = 15) -> Tuple[Optional[int], str
 
 
 HANDOFF_SID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")  # a Claude session id in --requester
+HANDOFF_STEP_KEY = re.compile(r"next([1-3]?)")  # --approved <report>:next or :next2, a follow-up the owner started
 HANDOFF_APPROVAL_DAYS = 7  # an approval card older than this does not open a write step of a handoff
 
 
@@ -663,10 +664,13 @@ class Tasks:
         return True
 
     def approved_step(self, approved: str, sid: str) -> Dict[str, str]:
-        """Checks `<card id>:<option key>` for a handoff: the card is a decision of the asking session (or of a
-        session it continues), the owner chose that option, and the card is not older than HANDOFF_APPROVAL_DAYS.
+        """Checks `<card id>:<key>` for a handoff. The card is of the asking session (or of a session it continues)
+        and not older than HANDOFF_APPROVAL_DAYS. Two cards count: a decision where the owner chose the option `key`,
+        and a report where he started a follow-up (`next`, or `next2` for the second one of a press with several, in
+        the order of `polar status` → steps). Each one opens one write step: `slot` is its key in result_json.
         Raises ValueError with the reason. Without this, the laptop session must ask again (2026-12-07: the owner
-        approved a WhatsApp message on a card and had to approve it a second time)."""
+        approved a WhatsApp message on a card and had to approve it a second time; 2026-12-15: the same with a
+        follow-up of a report)."""
         rid, _, key = (approved or "").partition(":")
         rid, key = rid.strip(), key.strip()
         if not rid or not key:
@@ -676,12 +680,16 @@ class Tasks:
         req = db.get(self.conn, rid)
         if not req:
             raise ValueError("card %s not found" % rid)
-        if req.get("kind") != "decision":
-            raise ValueError("card %s is not a decision" % rid)
-        chosen = (req.get("result") or {}).get("option")
-        if req.get("status") != "chosen" or chosen != key:
-            raise ValueError("card %s: the owner did not choose «%s» (status %s, option %s)"
-                             % (rid, key, req.get("status"), chosen))
+        res, slot = req.get("result") or {}, "handoff"
+        if req.get("kind") == "decision":
+            if req.get("status") != "chosen" or res.get("option") != key:
+                raise ValueError("card %s: the owner did not choose «%s» (status %s, option %s)"
+                                 % (rid, key, req.get("status"), res.get("option")))
+            label = next((o.get("label") or key for o in (req.get("options") or []) if o.get("key") == key), key)
+        elif req.get("kind") == "report":
+            label, slot = self._started_step(req, key)
+        else:
+            raise ValueError("card %s is not a decision or a report" % rid)
         owner = ((req.get("requester") or "").split() or [""])[0]
         if not HANDOFF_SID.fullmatch(owner) or sid not in db.lineage(owner):
             raise ValueError("card %s belongs to another session" % rid)
@@ -689,18 +697,38 @@ class Tasks:
         limit = (datetime.now(timezone.utc) - timedelta(days=HANDOFF_APPROVAL_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
         if decided < limit:
             raise ValueError("card %s was decided more than %d days ago" % (rid, HANDOFF_APPROVAL_DAYS))
-        if (req.get("result") or {}).get("handoff"):
-            raise ValueError("card %s already opened handoff %s" % (rid, req["result"]["handoff"]))
-        label = next((o.get("label") or key for o in (req.get("options") or []) if o.get("key") == key), key)
-        return {"id": rid, "title": req.get("title") or "", "label": label}
+        if res.get(slot):
+            raise ValueError("card %s already opened handoff %s" % (rid, res[slot]))
+        return {"id": rid, "title": req.get("title") or "", "label": label, "slot": slot, "kind": req["kind"],
+                "note": str(res.get("respond_note") or "").strip()}
+
+    @staticmethod
+    def _started_step(req: Dict[str, Any], key: str) -> Tuple[str, str]:
+        """(text, slot) of the follow-up `key` that the owner started on a report. Only his press counts (`via` =
+        next, written by Polar.on_next): a follow-up that the report only suggests, «ok» or «Pedir cambios» do not."""
+        rid, res, m = req["id"], req.get("result") or {}, HANDOFF_STEP_KEY.fullmatch(key)
+        if not m:
+            raise ValueError("report %s: --approved needs <report id>:next (or next1, next2, next3)" % rid)
+        steps = res.get("steps") or []
+        if req.get("status") != "revise" or res.get("via") != "next" or not steps:
+            raise ValueError("report %s: the owner did not start a follow-up (status %s)" % (rid, req.get("status")))
+        if not m.group(1) and len(steps) > 1:
+            raise ValueError("report %s: the owner started %d follow-ups; name one, next1 to next%d"
+                             % (rid, len(steps), len(steps)))
+        n = int(m.group(1) or 1)
+        if n > len(steps):
+            raise ValueError("report %s: the owner started only %d follow-up(s)" % (rid, len(steps)))
+        return steps[n - 1], "handoff_next%d" % n
 
     def create_handoff(self, title: str, text: str, requester: str, approved: str = "",
                        tier: Optional[str] = None) -> Optional[str]:
         """A server session hands one step to a new laptop session (browser, laptop-only MCP). Only the laptop
         claims it (where_hint laptop-only: launch_queued never starts it on the server). With `approved`
-        (`<card id>:<option key>`, checked by approved_step) the step may write what the text asks, once: the card keeps the task id in result.handoff, and a second
-        handoff with the same card is refused. `tier` (routine or build, None = not set) picks the start model of
-        the laptop session, as in triage_set; any other value raises ValueError."""
+        (`<card id>:<option key>` or `<report id>:next`, checked by approved_step) the step may write what the text
+        asks, once: the card keeps the task id in its slot of result_json, and a second handoff with the same
+        approval is refused. A follow-up is one short line, so its approval covers only what that line says.
+        `tier` (routine or build, None = not set) picks the start model of the laptop session, as in triage_set;
+        any other value raises ValueError."""
         if tier is not None and tier not in TIERS:
             raise ValueError("--tier is one of " + ", ".join(TIERS))
         parts = (requester or "").split()
@@ -708,6 +736,16 @@ class Tasks:
         back = parts[1] if len(parts) > 1 else ""
         if approved:
             ok = self.approved_step(approved, sid)
+        if approved and ok["kind"] == "report":
+            rule = ("El dueño ya aprobó este paso: en el informe «%s» (%s) eligió el seguimiento «%s». %sHaz las "
+                    "escrituras del texto que ese seguimiento pide, una sola vez, y no pidas otra aprobación para "
+                    "ellas. La aprobación cubre solo lo que dice el seguimiento: si el texto pide dinero, datos de "
+                    "producción o una credencial y el seguimiento no lo nombra, o pide cualquier otra escritura, "
+                    "pídelo al dueño con polar ask. Un mensaje a otra persona siempre necesita una tarjeta con su "
+                    "texto exacto. Guarda una captura de lo que hiciste. "
+                    % (ok["title"], ok["id"], ok["label"],
+                       "Su nota, que manda sobre el texto: «%s». " % ok["note"] if ok["note"] else ""))
+        elif approved:
             rule = ("El dueño ya aprobó este paso en la tarjeta «%s» (%s), opción «%s». Haz las escrituras que pide "
                     "el texto (un mensaje, un formulario, un cambio), tal como están escritas y una sola vez; no "
                     "pidas otra aprobación. Cualquier otra escritura, o un texto distinto del aprobado, pídelo al "
@@ -733,19 +771,24 @@ class Tasks:
                      "printf '%s' '<resultado>' | ~/.local/bin/herdr-deliver --tmux " + back + " - ; "
                      "luego termina con /exit.")
         if approved:
-            # Claim the card before the task exists: of two handoffs with the same card, only one gets a task.
+            # Claim the approval before the task exists: of two handoffs with the same one, only one gets a task.
+            slot = "$." + ok["slot"]
             claim = "pending-" + uuid.uuid4().hex[:8]
             got = self.conn.execute(
-                "UPDATE requests SET result_json=json_set(COALESCE(result_json,'{}'),'$.handoff',?) WHERE id=?"
-                " AND json_extract(COALESCE(result_json,'{}'),'$.handoff') IS NULL", (claim, ok["id"]))
+                "UPDATE requests SET result_json=json_set(COALESCE(result_json,'{}'),?,?) WHERE id=?"
+                " AND json_extract(COALESCE(result_json,'{}'),?) IS NULL", (slot, claim, ok["id"], slot))
             if got.rowcount != 1:
                 raise ValueError("card %s already opened a handoff" % ok["id"])
         tid = self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", None,
                            where_hint="laptop-only", requester=requester or None,
                            area=self.area_of_session(sid), tier=tier)  # the helper works in the folder of the asker
         if approved:
-            self.conn.execute("UPDATE requests SET result_json=json_set(result_json,'$.handoff',?) WHERE id=?",
-                              (tid or "failed", ok["id"]))
+            if tid:
+                self.conn.execute("UPDATE requests SET result_json=json_set(result_json,?,?) WHERE id=?",
+                                  (slot, tid, ok["id"]))
+            else:  # no task was created: the approval is not used
+                self.conn.execute("UPDATE requests SET result_json=json_remove(result_json,?) WHERE id=?",
+                                  (slot, ok["id"]))
         return tid
 
     def create_agent_task(self, channel: str, thread_ts: str, text: str,
@@ -2066,6 +2109,10 @@ def outcome_line(r: Dict[str, Any]) -> str:
         what = "el dueño eligió «%s»" % res.get("option")
     elif st == "sent":
         what = "enviado %s" % (res.get("permalink") or "")
+    elif st == "revise" and res.get("via") == "next":
+        # New work, not a change of the card: --replaces would close the report and lose the approval of the step.
+        what = "el dueño inició tu seguimiento: %s. Hazlo ahora; para un paso en la laptop usa --approved %s:next" % (
+            res.get("instructions") or "", r["id"])
     elif st == "revise":
         what = "pide cambios: %s. Escribe una tarjeta nueva con --replaces %s" % (
             res.get("instructions") or "", r["id"])

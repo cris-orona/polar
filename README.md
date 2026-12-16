@@ -154,10 +154,12 @@ bin/polar serve
 bin/polar ask decision --title "Deploy now?" --context "CI is green." \
   --option go:Go --option wait:Wait --requester "my-agent"
 bin/polar status <id>
-bin/polar handoff --title T --text-file F --requester R [--approved <card>:<option>] [--tier routine|build]
+bin/polar handoff --title T --text-file F --requester R [--approved <card>:<option>|<report>:next] [--tier routine|build]
                                   # one laptop step; read only, unless the owner chose <option> on decision
                                   # card <card> of this session (or one it continues) in the last 7 days;
-                                  # one card opens one write step
+                                  # one card opens one write step; <report>:next is the follow-up the owner
+                                  # started on a report of this session (next1..next3 = its place in `steps` of
+                                  # `polar status` when he started several); each follow-up opens one write step
 ```
 
 `deploy/` has an example macOS LaunchAgent and an `install.sh` that copies Polar to an always-on Mac over ssh.
