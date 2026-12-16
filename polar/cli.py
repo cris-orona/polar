@@ -262,6 +262,10 @@ def build_parser() -> argparse.ArgumentParser:
     ho.add_argument("--requester", required=True, help='"<session id> <tmux name>" of the asking session')
     ho.add_argument("--approved", default="", metavar="CARD:OPTION",
                     help="a decision card of this session where the owner chose OPTION: the step may write once")
+    ho.add_argument("--tier", choices=["routine", "build"], default=None,
+                    help="routine (open a page, read, check, take a screenshot, send an approved text) starts on "
+                         "Sonnet; build (code, design, money or permission logic, unclear scope) on Opus. "
+                         "Not given: Opus")
 
     td = sub.add_parser("task-done", help="the laptop tab of task <id> closed")
     td.add_argument("id")
@@ -801,10 +805,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print("polar: empty handoff text", file=sys.stderr)
                 return 2
             try:
-                tid = Tasks(db.connect(), None, "").create_handoff(args.title, text, args.requester, args.approved)
+                tid = Tasks(db.connect(), None, "").create_handoff(args.title, text, args.requester, args.approved,
+                                                                  args.tier)
             except ValueError as e:
                 print("polar: " + str(e), file=sys.stderr)
                 return 2
+            if args.tier is None:
+                print("polar: no --tier: the laptop session starts on Opus. Use --tier routine for a page check, a "
+                      "read, a screenshot or an approved text.", file=sys.stderr)
             _out({"id": tid, "where": "laptop", "status": "queued"})
             return 0 if tid else 1
         if args.cmd == "task-done":

@@ -625,6 +625,25 @@ def test_handoff_is_laptop_only(env, tk):
 
 
 
+def test_handoff_tier(env, tk, tmp_path, capsys):
+    """The tier of a handoff reaches the laptop queue, where server-tasks gives it to the bus as --tier."""
+    assert tk.get(tk.create_handoff("a", "paso", "abc task-12345678"))["tier"] is None
+    tid = tk.create_handoff("b", "paso", "abc task-12345678", tier="routine")
+    assert next(q for q in tk.queue_list() if q["id"] == tid)["tier"] == "routine"
+    with pytest.raises(ValueError):
+        tk.create_handoff("c", "paso", "abc task-12345678", tier="huge")
+    step = tmp_path / "step.txt"
+    step.write_text("Abre la página y toma una captura")
+    base = ["handoff", "--title", "d", "--text-file", str(step), "--requester", "abc task-12345678"]
+    assert cli.main(base + ["--tier", "routine"]) == 0
+    out = capsys.readouterr()
+    tk = Tasks(db.connect(), None, OWNER)  # the CLI opens its own database
+    assert "no --tier" not in out.err and tk.get(json.loads(out.out)["id"])["tier"] == "routine"
+    assert cli.main(base) == 0
+    out = capsys.readouterr()
+    assert "no --tier" in out.err and tk.get(json.loads(out.out)["id"])["tier"] is None
+
+
 def test_handoff_result_goes_by_session_id(env, tk):
     """The result goes to the session id with agent-bus deliver, not to the tmux name: agent-bus resumes a parked
     or closed session as task-w<sid8>, so a «herdr-deliver --tmux task-<task id>» reached nobody (2026-11-22)."""

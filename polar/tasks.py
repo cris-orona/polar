@@ -694,11 +694,15 @@ class Tasks:
         label = next((o.get("label") or key for o in (req.get("options") or []) if o.get("key") == key), key)
         return {"id": rid, "title": req.get("title") or "", "label": label}
 
-    def create_handoff(self, title: str, text: str, requester: str, approved: str = "") -> Optional[str]:
+    def create_handoff(self, title: str, text: str, requester: str, approved: str = "",
+                       tier: Optional[str] = None) -> Optional[str]:
         """A server session hands one step to a new laptop session (browser, laptop-only MCP). Only the laptop
         claims it (where_hint laptop-only: launch_queued never starts it on the server). With `approved`
         (`<card id>:<option key>`, checked by approved_step) the step may write what the text asks, once: the card keeps the task id in result.handoff, and a second
-        handoff with the same card is refused."""
+        handoff with the same card is refused. `tier` (routine or build, None = not set) picks the start model of
+        the laptop session, as in triage_set; any other value raises ValueError."""
+        if tier is not None and tier not in TIERS:
+            raise ValueError("--tier is one of " + ", ".join(TIERS))
         parts = (requester or "").split()
         sid = parts[0] if parts and HANDOFF_SID.fullmatch(parts[0]) else ""
         back = parts[1] if len(parts) > 1 else ""
@@ -738,7 +742,7 @@ class Tasks:
                 raise ValueError("card %s already opened a handoff" % ok["id"])
         tid = self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", None,
                            where_hint="laptop-only", requester=requester or None,
-                           area=self.area_of_session(sid))  # the helper works in the folder of the asker
+                           area=self.area_of_session(sid), tier=tier)  # the helper works in the folder of the asker
         if approved:
             self.conn.execute("UPDATE requests SET result_json=json_set(result_json,'$.handoff',?) WHERE id=?",
                               (tid or "failed", ok["id"]))
