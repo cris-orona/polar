@@ -424,3 +424,64 @@ def test_answer_before_the_body_is_read_closes(web, monkeypatch):
     monkeypatch.setattr(webapi._Handler, "do_POST", lambda self: self._json(200, {"ok": True}))
     out, closed = _framed(web, b"POST /act HTTP/1.1\r\nHost: @@\r\nContent-Length: ##\r\n\r\n")
     assert out.count(b"HTTP/1.1 ") == 1 and out.startswith(b"HTTP/1.1 200") and closed
+
+
+# -- «Comentar» in Mando: PDF marks sent with «Pedir cambios»
+ANN = [
+    {"n": 1, "page": 3, "kind": "highlight", "quote": "texto", "comment": "más claro",
+     "rect": [10, 20, 110.456, 40], "rects": [[10, 20, 110, 40]]},
+    {"n": 2, "page": 4, "kind": "ink", "rect": [0, 0, 50, 50], "ink_png": "/data/files/web1.000001/trazo-2.png",
+     "ink_key": "web1.000001", "extra": "dropped"},
+    {"n": 3, "page": 4, "kind": "note", "comment": "falta la fecha", "rect": [5, 5, 5, 5]},
+]
+
+
+def test_revise_with_annotations_stored_and_public(web, polar, reply_id):
+    from polar import cli
+    shown(polar, reply_id)
+    text = "1. p. 3 — «texto» — más claro"
+    assert act(web, reply_id, "revise", text=text, annotations=ANN) == (200, {"ok": True, "status": "revise"})
+    res = db.get(polar.conn, reply_id)["result"]
+    assert res["instructions"] == text and res["src"] == "web"
+    anns = res["annotations"]
+    assert [a["kind"] for a in anns] == ["highlight", "ink", "note"]
+    assert anns[0]["rect"] == [10.0, 20.0, 110.46, 40.0]
+    assert "extra" not in anns[1] and anns[1]["ink_png"].endswith("trazo-2.png")
+    pub = cli._public(db.get(polar.conn, reply_id))
+    assert pub["instructions"] == text and pub["annotations"] == anns
+
+
+def test_revise_without_annotations_has_no_key(web, polar, reply_id):
+    from polar import cli
+    shown(polar, reply_id)
+    assert act(web, reply_id, "revise", text="Más corto")[0] == 200
+    assert "annotations" not in db.get(polar.conn, reply_id)["result"]
+    assert "annotations" not in cli._public(db.get(polar.conn, reply_id))
+
+
+@pytest.mark.parametrize("bad", [
+    [],
+    "x",
+    [{"n": 1, "page": 1, "kind": "circle"}],
+    [{"n": 1, "page": 0, "kind": "note"}],
+    [{"n": True, "page": 1, "kind": "note"}],
+    [{"n": 1, "page": 1, "kind": "note", "comment": "x" * 1001}],
+    [{"n": 1, "page": 1, "kind": "note", "rect": [1, 2, 3]}],
+    [{"n": 1, "page": 1, "kind": "note", "rect": [1, 2, 3, "4"]}],
+    [{"n": 1, "page": 1, "kind": "highlight", "rects": [[1, 2, 3, 4]] * 41}],
+    [{"n": i, "page": 1, "kind": "note"} for i in range(1, 32)],
+])
+def test_revise_bad_annotations_refused(web, polar, reply_id, bad):
+    shown(polar, reply_id)
+    code, out = act(web, reply_id, "revise", text="cambia", annotations=bad)
+    assert code == 400 and not out["ok"]
+    assert db.get(polar.conn, reply_id)["status"] == "shown"
+
+
+def test_annotations_size():
+    def marks(ch):
+        return [{"n": i, "page": 1, "kind": "highlight", "quote": ch * 600, "comment": ch * 1000} for i in range(1, 31)]
+    assert len(webapi._annotations(marks("ñ"))) == 30  # the most the viewer lets the owner write in Spanish
+    with pytest.raises(webapi.ActionError):
+        webapi._annotations(marks("😀"))
+    assert webapi._annotations([{"n": 1, "page": 1, "kind": "note", "comment": "a\ud83d"}])[0]["comment"] == "a"

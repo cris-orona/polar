@@ -41,6 +41,7 @@ def _public(req: Dict[str, Any]) -> Dict[str, Any]:
         **({"respond_summary": res.get("respond_summary"), "respond_note": res["respond_note"]}
            if res.get("respond_note") else {}),
         **({"indexes": res["indexes"], "steps": res["steps"]} if res.get("steps") else {}),
+        **({"annotations": res["annotations"]} if res.get("annotations") else {}),
         **({"replaces": req["replaces"]} if req.get("replaces") else {}),
         **({"silent": True} if req.get("silent") else {}),
         **({"recipient": req["extra"]["recipient"]} if (req.get("extra") or {}).get("recipient") else {}),

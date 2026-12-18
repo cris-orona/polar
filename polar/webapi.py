@@ -25,7 +25,7 @@ from polar.core import Polar
 
 log = logging.getLogger("polar")
 DEFAULT_PORT = 8791
-MAX_BODY = 64 * 1024
+MAX_BODY = 256 * 1024
 SRC = "web"
 PLACE = re.compile(r"[\w.-]+")
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -303,7 +303,9 @@ def _run(polar: Polar, req: Dict[str, Any], action: str, body: Dict[str, Any]) -
     elif action == "revise":
         _need(req, ("reply", "decision", "email", "report", "questions"), ("shown", "noted"))
         text = _text(body.get("text"), "qué cambio quieres")
-        polar.on_revise_submit(owner, blocks.text_view(text, rid), src=SRC)
+        notes = _annotations(body.get("annotations"))
+        polar.on_revise_submit(owner, blocks.text_view(text, rid), src=SRC,
+                               respond={"annotations": notes} if notes else None)
     elif action == "next":
         _need(req, ("report",), ("shown", "noted"))
         steps = (req.get("report") or {}).get("next") or []
@@ -321,6 +323,63 @@ def _run(polar: Polar, req: Dict[str, Any], action: str, body: Dict[str, Any]) -
     # The core refuses in silence. A status that did not change means this call did not act.
     if _status(polar, rid) == req["status"]:
         raise ActionError("La tarjeta ya cambió (estado: %s)." % _status(polar, rid), 409)
+
+
+# «Comentar» in Mando: marks on a PDF (highlight, pen, note) sent with «Pedir cambios». `text` keeps the readable
+# numbered list (the wake message shows it); `annotations` keeps the structure for `polar status`. Pen marks carry
+# the path of a PNG in Polar's file folder: the session reads the picture itself.
+MAX_ANNOTATIONS = 30
+MAX_ANNOTATIONS_BYTES = 160 * 1024  # 30 full marks with accents fit
+ANNOTATION_KINDS = ("highlight", "ink", "note")
+
+
+def _num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and -1e6 < v < 1e6
+
+
+def _rect(v: Any) -> Optional[list]:
+    if isinstance(v, list) and len(v) == 4 and all(_num(x) for x in v):
+        return [round(float(x), 2) for x in v]
+    return None
+
+
+def _annotations(value: Any) -> Optional[list]:
+    """None when there are none. A bad list is refused whole (400): the owner's marks are never cut in silence."""
+    if value is None:
+        return None
+    bad = ActionError("Las marcas del PDF no son válidas.", 400)
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_ANNOTATIONS:
+        raise ActionError("Máximo %d marcas por envío." % MAX_ANNOTATIONS, 400)
+    out = []
+    for a in value:
+        if not isinstance(a, dict) or a.get("kind") not in ANNOTATION_KINDS:
+            raise bad
+        n, page = a.get("n"), a.get("page")
+        if any(not isinstance(x, int) or isinstance(x, bool) or not 1 <= x <= 10000 for x in (n, page)):
+            raise bad
+        item: Dict[str, Any] = {"n": n, "page": page, "kind": a["kind"]}
+        for key, cap in (("quote", 600), ("comment", 1000), ("ink_png", 400), ("ink_key", 40)):
+            v = a.get(key)
+            if v is None or v == "":
+                continue
+            if not isinstance(v, str) or len(v) > cap:
+                raise bad
+            item[key] = v.encode("utf-8", "ignore").decode("utf-8")  # no lone surrogate: it cannot be stored
+        if a.get("rect") is not None:
+            item["rect"] = _rect(a["rect"])
+            if item["rect"] is None:
+                raise bad
+        if a.get("rects") is not None:
+            rs = a["rects"]
+            if not isinstance(rs, list) or len(rs) > 40:
+                raise bad
+            item["rects"] = [_rect(r) for r in rs]
+            if any(r is None for r in item["rects"]):
+                raise bad
+        out.append(item)
+    if len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > MAX_ANNOTATIONS_BYTES:
+        raise ActionError("Las marcas del PDF ocupan demasiado.", 400)
+    return out
 
 
 class _Moved(Exception):
