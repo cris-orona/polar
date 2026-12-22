@@ -176,7 +176,8 @@ def test_send_edited_text(web, polar, user, reply_id):
 def test_send_bad_text_changes_nothing(web, polar, user, reply_id):
     shown(polar, reply_id)
     assert act(web, reply_id, "send", text="  ")[0] == 400
-    assert act(web, reply_id, "send", text="x" * (db.MAX_REPLY_CHARS + 1))[0] == 400
+    code, out = act(web, reply_id, "send", text="x" * (db.MAX_REPLY_CHARS + 1))
+    assert code == 400 and out["error"] == "Máximo 11000 caracteres."
     assert db.get(polar.conn, reply_id)["status"] == "shown" and not user.of("chat_postMessage")
 
 

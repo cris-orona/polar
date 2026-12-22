@@ -50,7 +50,8 @@ def test_nothing_given_is_400(web, polar, conn):
     shown(polar, rid)
     assert act(web, rid, "respond")[0] == 400
     assert act(web, rid, "respond", note="  ")[0] == 400
-    assert act(web, rid, "respond", note="x" * (db.MAX_REPLY_CHARS + 1))[0] == 400
+    assert act(web, rid, "respond", note="x" * (db.MAX_NOTE_CHARS + 1)) == (
+        400, {"ok": False, "error": "Máximo 10000 caracteres."})
     assert act(web, rid, "respond", option="a", answers={"x": "y"})[0] == 400
     assert db.get(conn, rid)["status"] == "shown"
 

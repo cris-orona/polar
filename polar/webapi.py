@@ -61,12 +61,12 @@ def _status(polar: Polar, rid: str) -> str:
     return req["status"] if req else ""
 
 
-def _text(value: Any, what: str) -> str:
+def _text(value: Any, what: str, limit: int = db.MAX_NOTE_CHARS) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ActionError("Falta el texto: %s." % what, 400)
     text = value.strip()
-    if len(text) > db.MAX_REPLY_CHARS:
-        raise ActionError("Máximo %d caracteres." % db.MAX_REPLY_CHARS, 400)
+    if len(text) > limit:
+        raise ActionError("Máximo %d caracteres." % limit, 400)
     return text
 
 
@@ -291,7 +291,7 @@ def _run(polar: Polar, req: Dict[str, Any], action: str, body: Dict[str, Any]) -
         _need(req, db.REPLY_KINDS, ("shown",))
         _gate("send", "Enviar un mensaje a otra persona")
         if body.get("text") is not None:
-            text = _text(body["text"], "el texto editado")
+            text = _text(body["text"], "el texto editado", db.MAX_REPLY_CHARS)
             _refused(polar.on_edit_submit(owner, blocks.text_view(text, rid)))
             # The edit must be stored before the send: else the old draft would go out.
             if (db.get(polar.conn, rid) or {}).get("final_text") != text:
@@ -401,8 +401,8 @@ def _note_of(body: Dict[str, Any]) -> str:
     if not isinstance(note, str):
         raise ActionError("La nota no es texto.", 400)
     note = note.strip()
-    if len(note) > db.MAX_REPLY_CHARS:
-        raise ActionError("Máximo %d caracteres." % db.MAX_REPLY_CHARS, 400)
+    if len(note) > db.MAX_NOTE_CHARS:
+        raise ActionError("Máximo %d caracteres." % db.MAX_NOTE_CHARS, 400)
     return note
 
 
@@ -554,8 +554,8 @@ def _answer(polar: Polar, req: Dict[str, Any], body: Dict[str, Any], respond: bo
             plan.append((qkey, None, _text(value, "la respuesta a %s" % qkey)))
     if note is not None and not isinstance(note, str):
         raise ActionError("La nota no es texto.", 400)
-    if note and len(note.strip()) > db.MAX_REPLY_CHARS:
-        raise ActionError("Máximo %d caracteres." % db.MAX_REPLY_CHARS, 400)
+    if note and len(note.strip()) > db.MAX_NOTE_CHARS:
+        raise ActionError("Máximo %d caracteres." % db.MAX_NOTE_CHARS, 400)
     # Check the whole set before any write, so a refusal leaves the card as it was.
     have = set(blocks.answers_of(req)) | set(given)
     gap = [i for i, q in enumerate(req["options"], 1) if q["key"] not in have]

@@ -4,7 +4,7 @@ import os
 import pytest
 
 from polar import cli, files
-from polar.tasks import MAX_STEER_CHARS, Tasks, with_note
+from polar.tasks import Tasks, with_note
 from tests.conftest import OWNER
 from tests.test_tasks import Sh, msg, texts
 
@@ -112,8 +112,7 @@ def test_arrow_steer_with_file(tk):
 
 def test_note_survives_a_long_text():
     note = "Archivos adjuntos del mensaje (1): a.png."
-    out = with_note("x" * (MAX_STEER_CHARS + 500), note)
-    assert len(out) <= MAX_STEER_CHARS and out.endswith(note)
+    assert with_note("x" * 12000, note) == "x" * 12000 + "\n\n" + note
     assert with_note(" hola ", "") == "hola"
 
 
@@ -252,16 +251,16 @@ def test_save_failure_keeps_the_message(conn, bot):
     assert "(⚠️ no pude bajar 1)" in texts(bot)[1]
 
 
-def test_plain_arrow_steer_is_still_cut(tk):
-    tk.on_message(msg("→ 2 " + "x" * (MAX_STEER_CHARS + 900), ts="92.1"))
-    assert len(tk.rows("steer")[0]["text"]) == MAX_STEER_CHARS
+def test_long_arrow_steer_is_never_cut(tk):
+    tk.on_message(msg("→ 2 " + "x" * 12000, ts="92.1"))
+    assert tk.rows("steer")[0]["text"] == "x" * 12000
 
 
 def test_long_thread_reply_keeps_the_files_note(tk):
     tk.on_message(msg("tarea", ts="93.1"))
-    tk.on_message(msg("y" * (MAX_STEER_CHARS + 900), ts="93.2", thread="93.1", subtype="file_share", files=[png()]))
+    tk.on_message(msg("y" * 12000, ts="93.2", thread="93.1", subtype="file_share", files=[png()]))
     s = tk.rows("steer")[0]["text"]
-    assert len(s) <= MAX_STEER_CHARS and s.endswith("(las imágenes también).") and "`polar files 93.2`" in s
+    assert s.startswith("y" * 12000) and s.endswith("(las imágenes también).") and "`polar files 93.2`" in s
 
 
 def test_token_goes_only_to_https_slack_hosts():

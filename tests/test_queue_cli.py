@@ -49,7 +49,7 @@ def test_bad_options_rejected(capsys, monkeypatch, tmp_path, opts):
 
 def test_reply_too_long_rejected(capsys, monkeypatch, tmp_path):
     code, _ = run(capsys, monkeypatch, tmp_path, "ask", "reply", "--channel", "C1",
-                  "--text", "x" * 3000, "--title", "T", "--requester", "sess-1 pane")
+                  "--text", "x" * 11001, "--title", "T", "--requester", "sess-1 pane")
     assert code == 2
 
 

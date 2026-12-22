@@ -208,6 +208,10 @@ Edit the plist first (label, owner id, URLs).
 | `POLAR_DEFAULT_WHERE` | `server` | `laptop` makes the laptop the default task host. |
 | `AGENT_TASK_MODEL` | `opus` | Model flag for task sessions. Empty means no flag. The bus (`agent-bus start-flag`, `resume-flag`) applies it. |
 
+Text limits: a reply or email draft holds up to 11000 characters (`db.MAX_REPLY_CHARS`). What the owner types to an
+agent (note, «Pedir cambios», answer, web task) holds up to 10000 (`db.MAX_NOTE_CHARS`). Slack windows hold 3000, so a
+longer reply is edited in the web UI. A long card shows a part in Slack and says so; the stored and sent text is whole.
+
 Canary card: `polar ask decision ... --canary` queues a test card for an end-to-end health check. It is stored with a `canary` marker in its extras, goes to no DM (Slack or otherwise) and is meant to be hidden by a web page. Only a decision can be a canary.
 
 More variables (timeouts, triage, Gmail) are in `docs/reference.md` and the source.

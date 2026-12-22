@@ -574,8 +574,7 @@ class Polar:
 
     # -- web mode: Slack only reminds about open action cards ------------------------
     def _card_url(self, rid: str) -> Optional[str]:
-        base = (os.environ.get("POLAR_WEB_URL") or "").strip().rstrip("/")
-        return "%s/?c=%s" % (base, rid) if base else None
+        return blocks.card_web_url(rid)
 
     def _open_action_cards(self) -> List[Dict[str, Any]]:
         marks = ",".join("?" * len(db.OPEN_STATUSES))
@@ -680,6 +679,16 @@ class Polar:
             log.error("message event failed: %s", error_code(exc))
 
     # -- modal that did not open: the thread reply takes its place ------------------
+    def _too_long_for_modal(self, rid: str, text: str, what: str) -> bool:
+        """A Slack input holds 3,000 characters. A window that opens with a longer text would save it cut, so it does
+        not open: the owner reads where to edit the whole text."""
+        if len(text) <= blocks.SLACK_INPUT_MAX:
+            return False
+        url = blocks.card_web_url(rid)
+        self._tell_owner(rid, "✏️ %s tiene %d caracteres y la ventana de Slack solo admite %d. Edita el texto entero en %s." % (
+            what, len(text), blocks.SLACK_INPUT_MAX, "<%s|Mando>" % url if url else "Mando"))
+        return True
+
     def _open_modal(self, req: Dict[str, Any], trigger_id: str, view: Dict[str, Any], kind: str,
                     qkey: Optional[str] = None) -> bool:
         """Open a text window. When Slack refuses (expired trigger), ask for the text in the card's thread."""
@@ -921,9 +930,9 @@ class Polar:
         text = blocks.modal_text(view).strip()
         if not text:
             return {"response_action": "errors", "errors": {"text_block": "Escribe qué cambio quieres."}}
-        if len(text) > db.MAX_REPLY_CHARS:
+        if len(text) > db.MAX_NOTE_CHARS:
             return {"response_action": "errors", "errors": {
-                "text_block": f"Máximo {db.MAX_REPLY_CHARS} caracteres."}}
+                "text_block": f"Máximo {db.MAX_NOTE_CHARS} caracteres."}}
         self._to_revise(view["private_metadata"], text, src=src, extra=respond)
         return None
 
@@ -1121,6 +1130,8 @@ class Polar:
             return
         if req["status"] != "shown":
             return self._stale(rid)
+        if self._too_long_for_modal(rid, blocks.reply_text(req), "Esta respuesta"):
+            return self.refresh_dm(rid)  # an old card still has the «Editar» button that opens the window
         self._open_modal(req, trigger_id, blocks.edit_modal(req), "edit")
 
     def on_edit_submit(self, user_id: str, view: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1190,6 +1201,9 @@ class Polar:
         if not req:
             return self._stale(rid)
         if any(q["key"] == qkey for q in req["options"]):
+            old = blocks.answer_text(blocks.answers_of(req).get(qkey) or {})
+            if self._too_long_for_modal(rid, old, "Tu respuesta"):
+                return
             self._open_modal(req, trigger_id, blocks.answer_modal(req, qkey), "qother", qkey)
 
     def on_q_note_click(self, user_id: str, rid: str, trigger_id: str) -> None:
@@ -1198,6 +1212,8 @@ class Polar:
         req = self._open_questions(rid)
         if not req:
             return self._stale(rid)
+        if self._too_long_for_modal(rid, (req.get("result") or {}).get("note") or "", "Tu nota"):
+            return
         self._open_modal(req, trigger_id, blocks.note_modal(req), "qnote")
 
     def on_q_submit(self, user_id: str, view: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1212,9 +1228,9 @@ class Polar:
         text = blocks.modal_text(view).strip()
         if qkey and not text:
             return {"response_action": "errors", "errors": {"text_block": "Escribe una respuesta."}}
-        if len(text) > db.MAX_REPLY_CHARS:
+        if len(text) > db.MAX_NOTE_CHARS:
             return {"response_action": "errors", "errors": {
-                "text_block": f"Máximo {db.MAX_REPLY_CHARS} caracteres."}}
+                "text_block": f"Máximo {db.MAX_NOTE_CHARS} caracteres."}}
         with self._qlock:
             req = self._open_questions(rid)
             if req:

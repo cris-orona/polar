@@ -138,8 +138,8 @@ def test_error_keeps_fallback(polar, conn, bot):
     req = shown(polar, rid)
     bot.views_fail = True
     click(polar, "revise", rid)
-    polar.on_message(reply(req, "x" * (db.MAX_REPLY_CHARS + 1)))
-    assert thread_posts(bot, req)[-1].startswith("⚠️ Máximo")
+    polar.on_message(reply(req, "x" * (db.MAX_NOTE_CHARS + 1)))
+    assert thread_posts(bot, req)[-1] == "⚠️ Máximo 10000 caracteres."
     assert db.get(conn, rid)["status"] == "shown"
     assert db.get_meta(conn, "fallback:" + rid) is not None
 

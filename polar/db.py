@@ -32,7 +32,8 @@ URL_RE = re.compile(r"^https?://\S+$")
 MAX_QUESTIONS = 5
 MAX_QUESTION_OPTIONS = 4
 KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
-MAX_REPLY_CHARS = 2600  # fits one Slack quote block and the edit modal
+MAX_REPLY_CHARS = 11000  # a reply or email draft and its edits: under Slack's 12,000 for one markdown_text post
+MAX_NOTE_CHARS = 10000   # what the owner types to an agent: note, «Pedir cambios», answer, task
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS requests (

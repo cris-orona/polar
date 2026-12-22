@@ -89,7 +89,11 @@ TITLE_MAX = 60
 MIN_ITEMS = 3
 MAX_ITEMS = 40
 MAX_ITEM_CHARS = 300
-MAX_STEER_CHARS = 4000
+TYPE_DONE_AGE = 600          # seconds a line that a later one finished waits for its own retry
+# A line up to 4,000 characters goes in one `send-keys`: that was the old cap (MAX_STEER_CHARS), so this size is known
+# to work in the input box of the agent CLI. Several parts in a row are not tested there: only a longer line uses them.
+TYPE_WHOLE = 4000
+TYPE_CHUNK = 3000            # characters of one `tmux send-keys`: tmux refuses a command over 16 KB
 MAX_CARD_QUOTE = 1500
 RELAY_POLL = 20.0            # seconds: the laptop relay (server-tasks, run by slack-watch) polls `polar steers`
 STEER_EXPIRE = 24 * 3600     # a steer that nobody took in this time is stale: no message
@@ -808,7 +812,7 @@ class Tasks:
         text. Any other card goes to triage, which finds the session that owns the subject or opens a new one.
         Return the task id, or None when the card or the message already has its task."""
         channel, thread = req.get("dm_channel") or OWNER_DM, req.get("dm_ts") or ""
-        text = text.strip()[:MAX_STEER_CHARS]
+        text = text.strip()
         agent_ts = None
         if not thread:
             if self.notices_on():
@@ -1122,7 +1126,6 @@ class Tasks:
             self.status_line(tid, self.received("🧭 Recibido."))
 
     def _steer_thread(self, channel: str, thread: str, ts: str, text: str) -> None:
-        text = text[:MAX_STEER_CHARS]
         task = self.conn.execute(
             "SELECT id FROM tasks WHERE kind='task' AND thread_ts=? ORDER BY created_at DESC, rowid DESC",
             (thread,)).fetchone()
@@ -1857,15 +1860,61 @@ class Tasks:
         return out
 
     # -- steering ----------------------------------------------------------
+    def _box(self, name: str) -> str:
+        """The pane behind a session name. It changes when the session starts again (its input box is empty then)."""
+        rc, out = self.tmux("display-message", "-p", "-t", "=" + name + ":", "#{pane_id} #{pane_pid}")
+        return (out or "").strip() if rc == 0 else ""
+
     def type_into(self, name: str, text: str) -> bool:
-        """Type one line into a tmux session and press Enter."""
-        line = " ".join(text.split())[:MAX_STEER_CHARS]
-        rc, _ = self.tmux("send-keys", "-t", "=" + name + ":", "-l", "--", line)
-        if rc != 0:
-            return False
+        """Type one line into a tmux session and press Enter. A long line goes in parts, never cut.
+
+        When a step fails, the meta key `typing:<name>` keeps how many parts are in the input box, and the next try
+        goes on from there. Nothing is deleted from the box: a person may have typed in it too. Another line for the
+        same session first finishes the pending one; the retry of that one then types nothing (`done`)."""
+        line = " ".join(text.split())
+        key, box = "typing:" + name, self._box(name)
+        st = db.get_meta(self.conn, key)
+        if not isinstance(st, dict) or st.get("box") != box:
+            st = {"box": box, "line": None, "parts": 0, "done": []}
+        now = time.time()
+        done = [d for d in st["done"] if now - d[1] < TYPE_DONE_AGE]
+        old, parts = st["line"], st["parts"]
+        if old is not None and old != line:
+            parts = self._type_parts(name, old, parts)
+            if parts >= 0:
+                db.set_meta(self.conn, key, {"box": box, "line": old, "parts": parts, "done": done})
+                return False
+            done.append([old, now])
+            parts = 0
+        ok = any(d[0] == line for d in done)
+        if ok:
+            done = [d for d in done if d[0] != line]
+        else:
+            parts = self._type_parts(name, line, parts)
+            ok = parts < 0
+        if ok or parts == 0:
+            left = {"box": box, "line": None, "parts": 0, "done": done} if done else None
+        else:
+            left = {"box": box, "line": line, "parts": parts, "done": done}
+        if left or st["line"] is not None or st["done"]:
+            db.set_meta(self.conn, key, left)
+        return ok
+
+    def _type_parts(self, name: str, line: str, start: int) -> int:
+        """Type the parts of `line` from number `start`, then Enter. Return -1 when all went in, else how many parts
+        are in the box."""
+        size = TYPE_WHOLE if len(line) <= TYPE_WHOLE else TYPE_CHUNK
+        chunks = [line[i:i + size] for i in range(0, len(line) or 1, size)]
+        for n in range(start, len(chunks)):
+            part = chunks[n]
+            if part.endswith(";"):  # tmux reads a last «;» as the end of the command and drops it
+                part = part[:-1] + "\\;"
+            rc, _ = self.tmux("send-keys", "-t", "=" + name + ":", "-l", "--", part)
+            if rc != 0:
+                return n
         self.sleep(0.5)
         rc, _ = self.tmux("send-keys", "-t", "=" + name + ":", "Enter")
-        return rc == 0
+        return -1 if rc == 0 else len(chunks)
 
     def deliver_steers(self) -> None:
         for s in self.rows("steer", "new"):
@@ -1907,7 +1956,7 @@ class Tasks:
         the bus found no place to type and gave the text to the Slack router, which finds the session: the reason
         is then ROUTER_HAS_IT and the owner must not write it again (two copies)."""
         argv = [self.bus_bin(), "deliver", sid, "--from", "polar", "--ref", ref,
-                "--text", "Polar (owner): " + " ".join(text.split())[:MAX_STEER_CHARS]
+                "--text", "Polar (owner): " + " ".join(text.split())
                 + (("\n\n[" + ANSWER_RULE.format(thread=thread, channel=channel) + "]") if thread and channel
                    else "")]
         if place and re.fullmatch(r"[\w.:-]+", place):
@@ -1955,7 +2004,7 @@ class Tasks:
             return
         self.say(s["channel"], s["thread_ts"],
                  "⚠️ No pude confirmar si tu mensaje llegó a la sesión (%s). Revisa antes de escribirlo otra vez. "
-                 "Tu texto, para que no se pierda:\n> %s" % (why, " ".join((s["text"] or "").split())[:MAX_STEER_CHARS]))
+                 "Tu texto, para que no se pierda:\n> %s" % (why, " ".join((s["text"] or "").split())))
 
     def _steer_context(self, s: Dict[str, Any], t: Optional[Dict[str, Any]]) -> Tuple[str, str]:
         """(what the owner answers, how it ended) for a steer whose session cannot take it."""
@@ -1985,7 +2034,7 @@ class Tasks:
         tid: Optional[str] = None
         try:
             what, last = self._steer_context(s, t)
-            text = (s["text"] or "").strip()[:MAX_STEER_CHARS]
+            text = (s["text"] or "").strip()
             body = ("Sobre %s: %s\n\n[Polar: el dueño escribió esto en el hilo de %s, pero su sesión ya no lo recibe%s. "
                     "Último resultado: %s. Si una sesión ya lleva este tema, es de ella.]" % (
                         what, text, what, " (%s)" % why if why else "", last))
@@ -2001,7 +2050,7 @@ class Tasks:
         self.update(s["id"], status="dropped", notified=1)
         self.say(s["channel"], s["thread_ts"],
                  "⚠️ Error: no pude abrir una tarea con tu mensaje. Tu texto, para que no se pierda:\n> %s"
-                 % " ".join((s["text"] or "").split())[:MAX_STEER_CHARS])
+                 % " ".join((s["text"] or "").split()))
         return False
 
     def sweep_steers(self) -> None:
@@ -2077,12 +2126,9 @@ class Tasks:
 
 
 def with_note(text: str, note: str) -> str:
-    """The owner's text and the files note, inside the steer limit: the text is cut, never the note."""
+    """The owner's whole text, then the files note."""
     text = text.strip()
-    if not note:
-        return text[:MAX_STEER_CHARS]
-    room = max(0, MAX_STEER_CHARS - len(note) - 2)
-    return (text or ONLY_FILES)[:room] + "\n\n" + note
+    return (text or ONLY_FILES) + "\n\n" + note if note else text
 
 
 def forwarded_text(ev: Dict[str, Any]) -> str:

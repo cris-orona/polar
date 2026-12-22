@@ -146,7 +146,7 @@ def test_edit_flow(polar, bot, user, reply_id):
 def test_edit_validation(polar, reply_id):
     shown(polar, reply_id)
     assert polar.on_edit_submit(OWNER, view(reply_id, "  "))["response_action"] == "errors"
-    assert polar.on_edit_submit(OWNER, view(reply_id, "x" * 5000))["response_action"] == "errors"
+    assert polar.on_edit_submit(OWNER, view(reply_id, "x" * 11001))["response_action"] == "errors"
     assert db.get(polar.conn, reply_id)["final_text"] is None
 
 

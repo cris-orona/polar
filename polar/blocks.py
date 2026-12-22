@@ -5,7 +5,7 @@ import json
 import os
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from polar import db, followups
 
@@ -13,11 +13,62 @@ from polar import db, followups
 SLACK_URL = (os.environ.get("POLAR_SLACK_URL") or "https://example.slack.com").rstrip("/")
 
 SECTION_LIMIT = 2900  # Slack allows 3000 characters in one text object
+SLACK_INPUT_MAX = 3000  # Slack: the most text one plain_text_input takes
+CUT_MARK = "… (texto entero en Mando)"
 
 
 def clip(text: str, limit: int = SECTION_LIMIT) -> str:
     text = text or ""
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def clip_marked(text: str, limit: int) -> str:
+    """Clip a text of the owner for display only and say where the whole text is."""
+    text = text or ""
+    return text if len(text) <= limit else text[: limit - len(CUT_MARK)].rstrip() + CUT_MARK
+
+
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+_LINK = re.compile(r"!?\[(?:[^\[\]\n]|\[[^\[\]\n]{0,300}\]){0,1000}\]\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*(?:\s+\"[^\"\n]*\")?\)"
+                   r"|<https?://[^>\s]+>|https?://[^\s<>]+")
+_LINK_WINDOW = 3000
+
+
+def _open_fence(text: str) -> str:
+    """The marker of the code block that is still open at the end of `text`, or «»."""
+    fence = ""
+    for line in text.split("\n"):
+        m = _FENCE.match(line)
+        if not m:
+            continue
+        if not fence:
+            if m.group(1)[0] == "~" or "`" not in m.group(2):
+                fence = m.group(1)
+        elif m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+            fence = ""
+    return fence
+
+
+def clip_md(text: str, limit: int) -> str:
+    """`clip` for Markdown that Slack renders: never end inside a link, and close a code block that is open."""
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    cut = limit - 1
+    fence = _open_fence(text[:cut])
+    if fence:
+        cut -= len(fence) + 1
+    start = text.rfind("\n", 0, cut) + 1
+    if re.fullmatch(r" {0,3}(`+|~+)[^`\n]*", text[start:cut]):
+        cut = max(start - 1, 0)  # half of a fence line: leave the line out
+    fence = _open_fence(text[:cut])
+    if fence:
+        return text[:cut] + "…\n" + fence
+    base = max(0, cut - _LINK_WINDOW)
+    for m in _LINK.finditer(text, base, min(len(text), cut + _LINK_WINDOW)):
+        if m.start() < cut < m.end() and m.start() > 0:
+            return text[:m.start()].rstrip() + "…"
+    return text[:cut] + "…"
 
 
 def quote(text: str) -> str:
@@ -100,13 +151,14 @@ def body_sections(text: str) -> List[str]:
     return parts
 
 
-def extra_blocks(req: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Body («📄 Qué es») and links of a decision or questions card."""
+def extra_blocks(req: Dict[str, Any], body_max: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Body («📄 Qué es») and links of a card. `body_max` cuts the body more (a reply card: see reply_room)."""
     ex = req.get("extra") or {}
     out: List[Dict[str, Any]] = []
     if ex.get("body"):
         out.append({"type": "section", "text": {"type": "mrkdwn", "text": "*📄 Qué es*"}})
-        out += [{"type": "markdown", "text": p} for p in body_sections(ex["body"])]
+        out += [{"type": "markdown", "text": p} for p in body_sections(
+            ex["body"] if body_max is None else clip_md(ex["body"].strip(), body_max))]
     if ex.get("links"):
         line = "  ·  ".join("<%s|%s>" % (ln["url"], ln["label"].replace("|", "/").replace(">", "")) for ln in ex["links"])
         out.append({"type": "context", "elements": [{"type": "mrkdwn", "text": clip("🔗 " + line, 2900)}]})
@@ -128,13 +180,32 @@ def body_level(req: Dict[str, Any]) -> int:
 
 
 def body_text(req: Dict[str, Any]) -> str:
-    """The long text of a card. Only a report has one: a reply is short (db.MAX_REPLY_CHARS)."""
+    """The long text of a card: a report's body, or the text of a reply or email."""
+    if req["kind"] in db.REPLY_KINDS:
+        return reply_text(req)
     return (req.get("draft_text") or "") if req["kind"] == "report" else ""
+
+
+def _extra_len(req: Dict[str, Any]) -> int:
+    """The characters of «📄 Qué es» that a card shows at most."""
+    body = ((req.get("extra") or {}).get("body") or "").strip()
+    return min(len(body), BODY_SECTION_CHARS * BODY_SECTIONS)
+
+
+def reply_room(req: Dict[str, Any]) -> Tuple[int, int]:
+    """(characters of the reply preview, characters of «📄 Qué es») on a reply card. Slack counts all the `markdown`
+    blocks of one message together (12,000), so both share the step of BODY_LIMITS. The body goes first, but the
+    preview keeps at least 2,600 characters (half of the smallest step). Only the card is cut, never the send."""
+    total = BODY_LIMITS[body_level(req)]
+    keep = min(len(reply_text(req)), 2600, total // 2)
+    body = min(_extra_len(req), total - keep)
+    return total - body, body
 
 
 def next_level(req: Dict[str, Any], level: int) -> Optional[int]:
     """The next step that makes the body of this card shorter. None when no step does."""
-    size = min(len(body_text(req)), BODY_LIMITS[level])
+    size = len(body_text(req)) + (_extra_len(req) if req["kind"] in db.REPLY_KINDS else 0)
+    size = min(size, BODY_LIMITS[level])
     for n in range(level + 1, len(BODY_LIMITS)):
         if BODY_LIMITS[n] < size:
             return n
@@ -156,21 +227,28 @@ def _head(req: Dict[str, Any]) -> List[Dict[str, Any]]:
                 f"{req.get('orig_name') or 'Alguien'} escribió{when}: \"{req['orig_text']}\"") + link}})
     if req["kind"] == "report":
         body, limit = body_text(req), BODY_LIMITS[body_level(req)]
-        blocks.append({"type": "markdown", "text": clip(body, limit)})
+        blocks.append({"type": "markdown", "text": clip_md(body, limit)})
         if len(body) > limit and report_web_url(req["id"]):
             blocks.append({"type": "context", "elements": [{
                 "type": "mrkdwn", "text": "✂️ Aquí va solo una parte. El texto entero está en «📄 Informe completo»."}]})
+    body_max: Optional[int] = None
     if req["kind"] in db.REPLY_KINDS:
+        room, body_max = reply_room(req)
         if req.get("email_cc"):
             blocks.append({"type": "context", "elements": [
                 {"type": "mrkdwn", "text": "Cc: " + clip(req["email_cc"], 300)}]})
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*Tu respuesta:*"}})
         # Same renderer as the send (markdown_text), so the preview matches what the recipient will see.
-        blocks.append({"type": "markdown", "text": clip(reply_text(req), 11000)})
+        text = reply_text(req)
+        blocks.append({"type": "markdown", "text": clip_md(text, room)})
+        if len(text) > room or body_max < _extra_len(req):
+            blocks.append({"type": "context", "elements": [{
+                "type": "mrkdwn", "text": "✂️ Aquí va solo una parte. El texto entero está en %s; «Enviar» lo manda "
+                                          "completo." % mando_link(req["id"])}]})
     if req.get("context"):
         blocks.append({"type": "section", "text": {"type": "mrkdwn",
                                                    "text": "*Por qué:* " + clip(req["context"])}})
-    blocks += extra_blocks(req)
+    blocks += extra_blocks(req, body_max)
     blocks.append({"type": "context", "elements": [
         {"type": "mrkdwn", "text": "🧵 Sesión: " + clip(session_label(req), 200)}]})
     if req.get("replaces"):
@@ -212,9 +290,11 @@ def questions_blocks(req: Dict[str, Any], hint: Optional[str] = None) -> List[Di
     rid, have = req["id"], answers_of(req)
     for i, q in enumerate(req["options"], 1):
         if q["key"] in have:
+            head = f"*{i}.* {clip(q['text'], 1000)} → "
             blocks.append({
                 "type": "section", "block_id": "polar_q_" + q["key"],
-                "text": {"type": "mrkdwn", "text": clip(f"*{i}.* {q['text']} → *{answer_text(have[q['key']])}*")},
+                "text": {"type": "mrkdwn", "text": head
+                         + "*%s*" % clip_marked(answer_text(have[q["key"]]), SECTION_LIMIT - len(head) - 2)},
                 "accessory": {"type": "button", "action_id": "polar_qreset", "value": f"{rid}:{q['key']}",
                               "text": {"type": "plain_text", "text": "Cambiar"}},
             })
@@ -246,7 +326,8 @@ def questions_blocks(req: Dict[str, Any], hint: Optional[str] = None) -> List[Di
                    "text": {"type": "plain_text", "text": "Enviar respuestas"}})
     bottom.append(revise_button(rid))
     if note:
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": clip("*Nota:* " + note)}})
+        blocks.append({"type": "section", "text": {
+            "type": "mrkdwn", "text": clip_marked("*Nota:* " + note, SECTION_LIMIT)}})
     blocks.append({"type": "actions", "block_id": "polar_actions", "elements": bottom})
     return blocks
 
@@ -269,6 +350,29 @@ def report_web_url(rid: str) -> Optional[str]:
     """The page of a report on the web front end, when POLAR_WEB_URL is set."""
     base = (os.environ.get("POLAR_WEB_URL") or "").strip().rstrip("/")
     return "%s/informes/%s" % (base, rid) if base else None
+
+
+def card_web_url(rid: str) -> Optional[str]:
+    """The card in Mando, when POLAR_WEB_URL is set."""
+    base = (os.environ.get("POLAR_WEB_URL") or "").strip().rstrip("/")
+    return "%s/?c=%s" % (base, rid) if base else None
+
+
+def mando_link(rid: str) -> str:
+    url = card_web_url(rid)
+    return "<%s|Mando>" % url if url else "Mando"
+
+
+def edit_button(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """«Editar» opens a window. A text that does not fit in it is edited in Mando: the button is a link then, and
+    there is none without POLAR_WEB_URL."""
+    rid = req["id"]
+    if len(reply_text(req)) <= SLACK_INPUT_MAX:
+        return {"type": "button", "action_id": "polar_edit", "value": rid,
+                "text": {"type": "plain_text", "text": "Editar"}}
+    url = card_web_url(rid)
+    return {"type": "button", "action_id": "polar_link:edit", "url": url,
+            "text": {"type": "plain_text", "text": "Editar en Mando"}} if url else None
 
 
 def report_buttons(req: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -392,11 +496,11 @@ def request_blocks(req: Dict[str, Any], hint: Optional[str] = None) -> List[Dict
         return blocks + followup_blocks(req) + ([sel] if sel else []) + [
             {"type": "actions", "block_id": "polar_actions", "elements": report_buttons(req)}] + later_blocks(req)
     if req["kind"] in db.REPLY_KINDS:
+        edit = edit_button(req)
         elements = [
             {"type": "button", "style": "primary", "action_id": "polar_send", "value": rid,
              "text": {"type": "plain_text", "text": "Enviar"}},
-            {"type": "button", "action_id": "polar_edit", "value": rid,
-             "text": {"type": "plain_text", "text": "Editar"}},
+            *([edit] if edit else []),
             {"type": "button", "action_id": "polar_discard", "value": rid,
              "text": {"type": "plain_text", "text": "Descartar"}},
         ]
@@ -464,7 +568,7 @@ def _result_line(req: Dict[str, Any]) -> str:
             if len(steps) > 1:
                 return "➡️ Seguimientos: " + clip(" · ".join(steps), 200)
             return "➡️ Seguimiento: " + clip(res.get("instructions", ""), 200)
-        return "🔁 Pediste cambios: " + clip(res.get("instructions", ""), 200)
+        return "🔁 Pediste cambios: " + clip_marked(res.get("instructions", ""), 200)
     if status == "replaced":
         return "↪️ Reemplazada por una tarjeta nueva"
     if status == "expired":
@@ -525,6 +629,7 @@ def fallback_text(req: Dict[str, Any]) -> str:
 
 
 def edit_modal(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Only for a text of at most SLACK_INPUT_MAX characters: core.on_edit_click checks it."""
     return {
         "type": "modal",
         "callback_id": "polar_edit_submit",
@@ -537,7 +642,8 @@ def edit_modal(req: Dict[str, Any]) -> Dict[str, Any]:
             "label": {"type": "plain_text", "text": "Texto"},
             "element": {
                 "type": "plain_text_input", "action_id": "text", "multiline": True,
-                "initial_value": reply_text(req)[:3000],
+                "max_length": SLACK_INPUT_MAX,
+                "initial_value": reply_text(req),
             },
         }],
     }
@@ -554,7 +660,8 @@ def revise_modal(req: Dict[str, Any]) -> Dict[str, Any]:
         "blocks": [{
             "type": "input", "block_id": "text_block",
             "label": {"type": "plain_text", "text": "¿Qué cambio quieres?"},
-            "element": {"type": "plain_text_input", "action_id": "text", "multiline": True},
+            "element": {"type": "plain_text_input", "action_id": "text", "multiline": True,
+                        "max_length": SLACK_INPUT_MAX},
         }],
     }
 
@@ -583,7 +690,8 @@ def answer_modal(req: Dict[str, Any], qkey: str) -> Dict[str, Any]:
             "type": "input", "block_id": "text_block",
             "label": {"type": "plain_text", "text": clip(q["text"], 2000)},
             "element": {"type": "plain_text_input", "action_id": "text", "multiline": True,
-                        **({"initial_value": answer_text(old)[:3000]} if old else {})},
+                        "max_length": SLACK_INPUT_MAX,
+                        **({"initial_value": answer_text(old)} if old else {})},
         }],
     }
 
@@ -600,7 +708,8 @@ def note_modal(req: Dict[str, Any]) -> Dict[str, Any]:
             "type": "input", "block_id": "text_block", "optional": True,
             "label": {"type": "plain_text", "text": "Contexto extra para la sesión"},
             "element": {"type": "plain_text_input", "action_id": "text", "multiline": True,
-                        **({"initial_value": note[:3000]} if note else {})},
+                        "max_length": SLACK_INPUT_MAX,
+                        **({"initial_value": note} if note else {})},
         }],
     }
 

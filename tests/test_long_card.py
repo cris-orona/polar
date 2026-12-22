@@ -100,20 +100,16 @@ def test_other_slack_errors_do_not_cut_the_body(polar, conn, bot):
     assert db.get(conn, rid)["compact"] == 0 and rid not in polar._card_fails
 
 
-def test_reply_is_never_cut(polar, conn, bot):
-    rid = db.create_request(conn, "reply", "Responder a Ana", draft_text="x" * db.MAX_REPLY_CHARS,
-                            target_channel="C1")
-
-    def post(**kw):
-        bot._rec("chat_postMessage", **kw)
-        raise SlackErr("msg_blocks_too_long")
-    bot.chat_postMessage = post
-    for _ in range(MAX_CARD_FAILS - 1):
-        polar.deliver_pending()
-    assert len(bot.of("chat_postMessage")) == MAX_CARD_FAILS - 1  # one try per tick: a reply has no steps
-    polar.deliver_pending()
+def test_long_reply_shrinks_only_its_preview(polar, conn, bot, user):
+    text = "x" * db.MAX_REPLY_CHARS
+    rid = db.create_request(conn, "reply", "Responder a Ana", draft_text=text, target_channel="C1")
+    refuse_over(bot, "chat_postMessage", 3000)
+    assert polar.deliver_pending() == 1  # one tick, no failure
+    assert [body_len(p) for p in bot.of("chat_postMessage")] == [11000, 9000, 6000, 3000]
     req = db.get(conn, rid)
-    assert req["status"] == "failed" and req["compact"] == 0  # counted, then the owner is told
+    assert req["status"] == "shown" and req["compact"] == 3 and req["draft_text"] == text
+    polar.on_send(polar.owner_id, rid)
+    assert user.of("chat_postMessage")[0]["markdown_text"] == text
 
 
 def test_next_level_skips_steps_that_change_nothing():
