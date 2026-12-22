@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from polar import db
 
 warnings.filterwarnings("ignore", category=FutureWarning)
-SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"]
+SCOPES = ["https://www.googleapis.com/auth/calendar.readonly", "https://www.googleapis.com/auth/calendar.events"]
 REDIRECT = "http://localhost:8765/"
 TZ = "America/Mexico_City"
 CACHE_S = 300
@@ -92,7 +92,7 @@ def _creds() -> Any:
     from google.oauth2.credentials import Credentials
 
     try:
-        creds = Credentials.from_authorized_user_file(str(token_path()), SCOPES)
+        creds = Credentials.from_authorized_user_file(str(token_path()))
     except (ValueError, OSError):
         raise NotConnected()
     if not creds.valid:
@@ -189,3 +189,86 @@ def today(fetch: Optional[Any] = None) -> Dict[str, Any]:
     _failed.clear()
     _cache["today"] = (time.time(), out)
     return out
+
+
+def free_slots(busy: Dict[str, List[Tuple[datetime, datetime]]], start: datetime, end: datetime,
+               minutes: int, day_from: int = 9, day_to: int = 19) -> List[Tuple[datetime, datetime]]:
+    """Windows of at least `minutes` inside [start, end] (Mexico City hours day_from..day_to) where nobody is busy."""
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo(TZ)
+    spans = sorted((max(s, start), min(e, end)) for v in busy.values() for s, e in v if e > start and s < end)
+    out: List[Tuple[datetime, datetime]] = []
+    day = start.astimezone(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    while day < end:
+        lo = max(day.replace(hour=day_from), start)
+        hi = min(day.replace(hour=day_to), end)
+        cur = lo
+        for s, e in spans:
+            if e <= cur or s >= hi:
+                continue
+            if s - cur >= timedelta(minutes=minutes):
+                out.append((cur, s))
+            cur = max(cur, e)
+        if hi - cur >= timedelta(minutes=minutes):
+            out.append((cur, hi))
+        day += timedelta(days=1)
+    return out
+
+
+def busy(emails: List[str], start: datetime, end: datetime, query: Optional[Any] = None) -> Dict[str, Any]:
+    """Free/busy of the owner and of the given people (read only: Google shows only busy blocks, no titles).
+
+    {email: {"busy": [(start, end)], "error": code or None}}. A person who does not share free/busy comes back with an error."""
+    if query is None:
+        from googleapiclient.discovery import build
+
+        svc = build("calendar", "v3", credentials=_creds(), cache_discovery=False)
+        query = lambda body: svc.freebusy().query(body=body).execute()  # noqa: E731
+    ids = ["primary"] + [e for e in emails if e]
+    res = query({"timeMin": start.isoformat(), "timeMax": end.isoformat(), "timeZone": TZ,
+                 "items": [{"id": i} for i in ids]})
+    out: Dict[str, Any] = {}
+    for key, val in (res.get("calendars") or {}).items():
+        errs = val.get("errors") or []
+        spans = [(datetime.fromisoformat(b["start"].replace("Z", "+00:00")),
+                  datetime.fromisoformat(b["end"].replace("Z", "+00:00"))) for b in val.get("busy") or []]
+        out[key] = {"busy": spans, "error": (errs[0].get("reason") if errs else None)}
+    return out
+
+
+class NeedsWriteScope(Exception):
+    pass
+
+
+def can_write() -> bool:
+    try:
+        return "https://www.googleapis.com/auth/calendar.events" in (_creds().scopes or [])
+    except NotConnected:
+        return False
+
+
+def invite(title: str, start: datetime, minutes: int, attendees: List[str], description: str = "",
+           meet: bool = True, insert: Optional[Any] = None) -> Dict[str, Any]:
+    """Create one event on the owner's primary calendar and send the invitation by Google.
+
+    Needs the calendar.events scope (sign in again from Mando after the scope was added)."""
+    body: Dict[str, Any] = {
+        "summary": title, "description": description,
+        "start": {"dateTime": start.isoformat(), "timeZone": TZ},
+        "end": {"dateTime": (start + timedelta(minutes=minutes)).isoformat(), "timeZone": TZ},
+        "attendees": [{"email": a} for a in attendees],
+    }
+    if meet:
+        body["conferenceData"] = {"createRequest": {"requestId": "polar-%d" % int(time.time()),
+                                                    "conferenceSolutionKey": {"type": "hangoutsMeet"}}}
+    if insert is None:
+        if not can_write():
+            raise NeedsWriteScope()
+        from googleapiclient.discovery import build
+
+        svc = build("calendar", "v3", credentials=_creds(), cache_discovery=False)
+        insert = lambda b: svc.events().insert(calendarId="primary", body=b, sendUpdates="all",  # noqa: E731
+                                               conferenceDataVersion=1).execute()
+    ev = insert(body)
+    return {"id": ev.get("id"), "link": ev.get("htmlLink"), "meet": ev.get("hangoutLink")}

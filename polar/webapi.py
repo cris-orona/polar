@@ -108,7 +108,7 @@ def calendar_action(body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     action = body.get("action")
     try:
         if action == "cal_today":
-            return 200, dict(gcal.today(), ok=True)
+            return 200, dict(gcal.today(), ok=True, can_write=gcal.can_write())
         if action == "cal_auth_url":
             return 200, {"ok": True, "url": gcal.auth_url()}
         if action == "cal_auth_finish":

@@ -185,6 +185,22 @@ def build_parser() -> argparse.ArgumentParser:
     rp_ = sub.add_parser("replay", help="read one owner DM again (a message that Polar missed); needs the bot token")
     rp_.add_argument("ts", help="the ts of the message in the owner's DM with Polar")
 
+    cl = sub.add_parser("cal", help="Google Calendar, read only: free/busy of the owner and of other people")
+    cl_sub = cl.add_subparsers(dest="cal_cmd", required=True)
+    cb = cl_sub.add_parser("busy", help="busy blocks and common free windows (JSON)")
+    cb.add_argument("--with", dest="people", action="append", default=[], metavar="EMAIL",
+                    help="another person's email; repeat. Google shows only busy blocks")
+    cb.add_argument("--from", dest="date_from", required=True, help="YYYY-MM-DD (Mexico City)")
+    cb.add_argument("--to", dest="date_to", help="YYYY-MM-DD, inclusive; default = --from")
+    cb.add_argument("--minutes", type=int, default=30, help="length of the free window to look for")
+
+    ci = cl_sub.add_parser("invite", help="create an event and send the invitation (run only after the owner approved it)")
+    ci.add_argument("--title", required=True)
+    ci.add_argument("--start", required=True, help="YYYY-MM-DDTHH:MM, Mexico City")
+    ci.add_argument("--minutes", type=int, default=30)
+    ci.add_argument("--attendee", action="append", default=[], metavar="EMAIL")
+    ci.add_argument("--description", default="")
+
     ml = sub.add_parser("mail", help="Gmail: auth, search, thread, draft, inbox")
     ml_sub = ml.add_subparsers(dest="mail_cmd", required=True)
     ml_sub.add_parser("auth", help="connect Gmail (OAuth, no browser on this host)")
@@ -340,6 +356,56 @@ def _wait_for_redirect() -> str:
     finally:
         if srv:
             srv.shutdown()
+
+
+def cmd_cal_invite(args: argparse.Namespace) -> int:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from polar import gcal
+    try:
+        start = datetime.strptime(args.start, "%Y-%m-%dT%H:%M").replace(tzinfo=ZoneInfo(gcal.TZ))
+        _out(gcal.invite(args.title, start, args.minutes, args.attendee, args.description))
+    except ValueError as exc:
+        _out({"error": str(exc)})
+        return 2
+    except gcal.NeedsWriteScope:
+        print("Calendar has read-only access: sign in again from Mando (Conectar calendario) to allow invitations.",
+              file=sys.stderr)
+        return 2
+    except gcal.NotConnected:
+        print("Calendar is not connected: connect it from Mando (Conectar calendario).", file=sys.stderr)
+        return 2
+    except Exception as exc:  # code only, never request data
+        _out({"error": gcal.cause(exc)[0]})
+        return 1
+    return 0
+
+
+def cmd_cal(args: argparse.Namespace) -> int:
+    if args.cal_cmd == "invite":
+        return cmd_cal_invite(args)
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from polar import gcal
+    tz = ZoneInfo(gcal.TZ)
+    try:
+        d0 = datetime.strptime(args.date_from, "%Y-%m-%d").replace(tzinfo=tz)
+        d1 = datetime.strptime(args.date_to or args.date_from, "%Y-%m-%d").replace(tzinfo=tz) + timedelta(days=1)
+        res = gcal.busy(args.people, d0, d1)
+    except ValueError as exc:
+        _out({"error": str(exc)})
+        return 2
+    except gcal.NotConnected:
+        print("Calendar is not connected: connect it from Mando (Conectar calendario).", file=sys.stderr)
+        return 2
+    except Exception as exc:  # code only, never request data
+        _out({"error": gcal.cause(exc)[0]})
+        return 1
+    fmt = lambda t: t.astimezone(tz).strftime("%Y-%m-%d %H:%M")  # noqa: E731
+    _out({"people": {k: {"busy": [[fmt(s), fmt(e)] for s, e in v["busy"]], "error": v["error"]} for k, v in res.items()},
+          "free_for_all": [[fmt(s), fmt(e)] for s, e in
+                           gcal.free_slots({k: v["busy"] for k, v in res.items() if not v["error"]}, d0, d1, args.minutes)]})
+    return 0
 
 
 def cmd_mail(args: argparse.Namespace) -> int:
@@ -730,6 +796,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _out({"error": code})
                 return 1
             return 0
+        if args.cmd == "cal":
+            return cmd_cal(args)
         if args.cmd == "mail":
             return cmd_mail(args)
         if args.cmd == "thread":
