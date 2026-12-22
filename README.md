@@ -13,11 +13,14 @@ the approval.
 
 The story behind it: [How I run a software factory of coding agents](https://crisorona.me/blog/software-factory.html).
 
+Related: [agent-harness](https://github.com/cris-orona/agent-harness), session ownership, parking, handoff and a release desk for Claude Code.
+
 ## Try the demo
 
 See the web UI on sample cards in one minute. No Slack app, no token and no config:
 
 ```sh
+git clone https://github.com/cris-orona/polar.git && cd polar
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 bin/polar demo                 # then open the login link it prints
 bin/polar demo --lang es --port 8793
@@ -68,6 +71,9 @@ agent -> polar CLI -> SQLite queue -> Polar app (Socket Mode)
 | `agent` | A card that offers to open a new agent session for a message. | The owner starts the session. |
 
 ### Scheduled follow-ups
+
+The quoted card texts below are in Spanish because Slack shows them in Spanish today. The time words in `SPEC` are
+Spanish too: `mañana` is tomorrow, `lunes` is Monday, `30-nov` is 30 November.
 
 `polar report … --revisar "SPEC|what"` (repeat, max 3) asks the bus to hand `what` back to the session when SPEC is met
 (`30-nov 10:00`, `mañana 9:00`, `+3d 9:00`, `prod:<repo>#<n>`, `ci:<repo>#<n>`). Polar checks every item
