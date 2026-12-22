@@ -2,6 +2,10 @@
 
 Polar is a personal Slack approval app for AI coding agents.
 
+![Polar demo: an inbox where coding agents wait for one click before any outward action](docs/img/demo.gif)
+
+76 seconds, demo mode, sample data.
+
 An agent (for example a Claude Code session) often needs a human yes or no. It may need to
 send a message as you, pick one option, or answer a few questions. Polar gives the agent one
 CLI command for this. Polar then sends you a card in a Slack DM with buttons. Your click is
