@@ -113,8 +113,8 @@ def test_still_a_status_question(text):
 
 
 @pytest.mark.parametrize("text", [
-    "How’s the CI speedup doing?", "how's coppel?", "where are we with the payments?", "any update on Logros?",
-    "qué tal va lo de Dalia?", "cómo anda el onboarding de Coppel", "status on the release", "cómo quedó el deploy",
+    "How’s the CI speedup doing?", "how's acme?", "where are we with the payments?", "any update on Logros?",
+    "qué tal va lo de Dalia?", "cómo anda el onboarding de Acme", "status on the release", "cómo quedó el deploy",
     "en qué vamos con la ontología", "how's the deploy going?"])
 def test_wider_status_words(text):
     """The owner writes in English and Spanish: 2 of 198 of his texts matched the first words (11-24 to 11-25)."""
@@ -122,7 +122,7 @@ def test_wider_status_words(text):
 
 
 @pytest.mark.parametrize("text", [
-    "how's the CI? fix it", "how's the PR, merge it", "where are we with Coppel? send them the list",
+    "how's the CI? fix it", "how's the PR, merge it", "where are we with Acme? send them the list",
     "how's it going to work with fleets?", "qué tal va el CI? arréglalo", "any update on Logros? write the doc",
     "Where's that? How's that doing? Does the flete independiente get redirected?",
     "cómo vamos con la ontología? ¿qué más deberíamos de empujar?"])
