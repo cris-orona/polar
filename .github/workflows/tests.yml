@@ -11,13 +11,18 @@ permissions:
 
 jobs:
   pytest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # 3.9 is the oldest version the README says Polar runs on.
-        python-version: ["3.9", "3.12"]
+        include:
+          # 3.9 is the oldest version the README says Polar runs on.
+          # setup-python has no 3.9 build for Ubuntu 26.04, so that job stays on 24.04.
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
