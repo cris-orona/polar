@@ -1,5 +1,7 @@
 # Polar
 
+[![tests](https://github.com/cris-orona/polar/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/cris-orona/polar/actions/workflows/tests.yml)
+
 Polar is a personal Slack approval app for AI coding agents.
 
 ![Polar demo: an inbox where coding agents wait for one click before any outward action](docs/img/demo.gif)
