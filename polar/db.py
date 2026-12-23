@@ -112,6 +112,7 @@ NEW_COLUMNS = {
     "agent_where": "TEXT",  # set on an «Abro un agente» card: where the new session runs
     "email_cc": "TEXT",
     "email_subject": "TEXT",
+    "email_to": "TEXT",  # who the mail goes to, read from the thread at delivery (gmail.reply_to); the send uses it
     "extras_json": "TEXT",  # decision/questions: {"body": md, "links": [...], "files": [...]}
     "compact": "INTEGER NOT NULL DEFAULT 0",  # the body step (blocks.BODY_LIMITS) that Slack accepted
     "and_continue": "INTEGER NOT NULL DEFAULT 0",  # decision chosen with «Sí, y sigue»: the session goes on with the plan
@@ -720,9 +721,9 @@ def set_compact(conn: Any, rid: str, level: int) -> None:
 
 
 def set_original(conn: Any, rid: str, **fields: Optional[str]) -> None:
-    """Store the message a reply answers. Only the orig_* columns are allowed."""
+    """Store the message a reply answers. Only the orig_* columns, the subject and the recipient of a mail are allowed."""
     keys = [k for k in fields if k in ("orig_name", "orig_time", "orig_text",
-                                       "orig_permalink", "orig_channel_name", "email_subject")]
+                                       "orig_permalink", "orig_channel_name", "email_subject", "email_to")]
     if not keys:
         return
     conn.execute(f"UPDATE requests SET {', '.join(k + '=?' for k in keys)} WHERE id=?",

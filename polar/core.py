@@ -147,7 +147,7 @@ class Polar:
         return self._gmail
 
     def fetch_original_email(self, req: Dict[str, Any]) -> None:
-        """Quote the last message of the Gmail thread. On failure, log the code only."""
+        """Quote the last message of the Gmail thread and store who the reply goes to. On failure, log the code only."""
         from polar import gmail
         found: Dict[str, Any] = {}
         try:
@@ -155,6 +155,8 @@ class Polar:
             found = {k: v for k, v in info.items() if v}
             if "subject" in found:
                 found["email_subject"] = found.pop("subject")
+            if req.get("email_to"):  # a second delivery: Mando may have shown the first recipient already
+                found.pop("email_to", None)
         except Exception as exc:
             log.warning("email original fetch failed for %s: %s", req["id"], gmail.error_code(exc))
         db.set_original(self.conn, req["id"], **found)
@@ -893,7 +895,8 @@ class Polar:
         from polar import gmail
         rid = req["id"]
         try:
-            res = gmail.send_reply(self.gmail(), req["target_thread_ts"], text, req.get("email_cc"))
+            res = gmail.send_reply(self.gmail(), req["target_thread_ts"], text, req.get("email_cc"),
+                                   to=req.get("email_to"))  # who the card showed, also when a newer mail came in
             db.transition(self.conn, rid, "sending", "sent", final_text=text,
                           result_json=json.dumps(dict(res, src=src) if src else res), decided_at=db.now_iso())
         except Exception as exc:

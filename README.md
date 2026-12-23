@@ -68,7 +68,7 @@ agent -> polar CLI -> SQLite queue -> Polar app (Socket Mode)
 | `reply` | A draft message for a channel or thread. Buttons: Send, Edit, Discard, Request changes. | Send posts the text as the owner. Edit opens a modal first. |
 | `decision` | A title, context and 2 to 4 options. | The chosen option goes back to the agent. |
 | `questions` | 1 to 5 typed questions with options or free text. | The answers go back to the agent. |
-| `email` | A Gmail draft reply, like `reply`. Needs a Gmail OAuth setup. | Send sends the mail in the same thread. |
+| `email` | A Gmail draft reply, like `reply`. Needs a Gmail OAuth setup. | The card shows «Para», read from the thread. Send sends the mail there, in the same thread. |
 | `report` | An FYI card: what a session did, with links, optional file and follow-up buttons. | No approval needed. Follow-up buttons start new work. |
 | `agent` | A card that offers to open a new agent session for a message. | The owner starts the session. |
 

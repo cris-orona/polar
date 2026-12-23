@@ -45,6 +45,7 @@ def _public(req: Dict[str, Any]) -> Dict[str, Any]:
         **({"replaces": req["replaces"]} if req.get("replaces") else {}),
         **({"silent": True} if req.get("silent") else {}),
         **({"recipient": req["extra"]["recipient"]} if (req.get("extra") or {}).get("recipient") else {}),
+        **({"email_to": req.get("email_to"), "email_cc": req.get("email_cc")} if req["kind"] == "email" else {}),
         **({"message_id": res["message_id"], "thread_id": res.get("thread_id")} if res.get("message_id") else {}),
         **({"questions": [{"key": q["key"], "text": q["text"]} for q in req["options"]],
             "answers": res.get("answers", {}), "note": res.get("note", "")}

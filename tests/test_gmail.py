@@ -7,7 +7,7 @@ import stat
 
 import pytest
 
-from polar import cli, db, gmail, inbox
+from polar import blocks, cli, db, gmail, inbox
 from tests.conftest import OWNER
 
 
@@ -272,6 +272,170 @@ def test_ask_email_cli(data, monkeypatch, capsys):
     rid = json.loads(capsys.readouterr().out)["id"]
     req = db.get(db.connect(), rid)
     assert req["kind"] == "email" and req["target_thread_ts"] == "T1" and req["email_cc"] == "a@b.example"
+
+
+def para(blocks):
+    """The «Para» and «Cc» lines of a card, in order."""
+    return [e["text"] for b in blocks if b["type"] == "context" for e in b["elements"] if e["text"][:4] in ("Para", "Cc: ")]
+
+
+def test_email_recipient_is_stored_at_delivery_and_shown(polar, bot, conn, email_id):
+    polar._gmail = make()
+    polar.deliver_pending()
+    assert db.get(conn, email_id)["email_to"] == "Ana Pérez <ana@client.example>"
+    assert para(bot.of("chat_postMessage")[0]["blocks"]) == ["Para: Ana Pérez <ana@client.example>", "Cc: jefe@corp.example"]
+    pub = cli._public(db.get(conn, email_id))
+    assert pub["email_to"] == "Ana Pérez <ana@client.example>" and pub["email_cc"] == "jefe@corp.example"
+
+
+def test_email_goes_to_the_stored_recipient_when_a_newer_mail_arrives(polar, conn, email_id):
+    polar._gmail = svc = make()
+    polar.deliver_pending()
+    svc.messages.append(msg("m4", "Otro <otro@other.example>", "me@corp.example", subject="Re: Cotización"))
+    polar.on_send(OWNER, email_id)
+    m = decode(svc.of("messages.send")[0]["body"]["raw"])
+    assert m["To"] == "Ana Pérez <ana@client.example>"
+    assert m["In-Reply-To"] == "<m4@mail>"  # the threading still follows the last message
+
+
+def test_email_without_stored_recipient_finds_it_at_the_send(polar, conn, email_id):
+    polar._gmail = svc = make()
+    polar.deliver_pending()
+    conn.execute("UPDATE requests SET email_to=NULL WHERE id=?", (email_id,))  # a card from before the column
+    svc.messages.append(msg("m4", "Otro <otro@other.example>", "me@corp.example"))
+    polar.on_send(OWNER, email_id)
+    assert decode(svc.of("messages.send")[0]["body"]["raw"])["To"] == "Otro <otro@other.example>"
+
+
+def _fails(kw):
+    raise RuntimeError("secret ya29.token")
+
+
+def test_email_failed_thread_read_shows_no_recipient(polar, bot, conn, email_id):
+    polar._gmail = svc = make()
+    svc.responses["threads.get"] = _fails
+    polar.deliver_pending()
+    req = db.get(conn, email_id)
+    assert req["status"] == "shown" and req["email_to"] is None
+    assert para(bot.of("chat_postMessage")[0]["blocks"]) == ["Cc: jefe@corp.example"]
+    polar.deliver_pending()
+    assert len(svc.of("threads.get")) == 1  # no retry
+
+
+def test_email_failed_profile_read_keeps_the_quote(polar, conn, email_id):
+    polar._gmail = svc = make()
+    svc.responses["getProfile"] = _fails
+    polar.deliver_pending()
+    req = db.get(conn, email_id)
+    assert req["email_to"] is None and req["orig_name"] == "Ana Pérez" and req["email_subject"] == "Re: Cotización"
+
+
+def test_email_card_that_replaces_another_reads_its_own_recipient(polar, conn, email_id):
+    polar._gmail = svc = make()
+    polar.deliver_pending()
+    svc.messages.append(msg("m4", "Beto <beto@client.example>", "me@corp.example"))
+    new = db.create_request(conn, "email", "Responder a Beto", "plazo", "s1", draft_text="Hola", target_thread_ts="T1",
+                            replaces=email_id)
+    db.mark_replaced(conn, email_id)
+    assert db.get(conn, new)["email_to"] is None
+    polar.deliver_pending()
+    assert db.get(conn, new)["email_to"] == "Beto <beto@client.example>"
+    assert db.get(conn, email_id)["email_to"] == "Ana Pérez <ana@client.example>"
+
+
+def test_reply_to_rule():
+    ana = msg("m1", '"Pérez, Ana"\r\n <ana@client.example>', "me@corp.example")
+    mine = msg("m2", "Yo <ME@corp.example>", "Ana <ana@client.example>, b@client.example")
+    assert gmail.reply_to([ana], "me@corp.example") == '"Pérez, Ana" <ana@client.example>'
+    assert gmail.reply_to([ana, mine], "me@corp.example") == '"Pérez, Ana" <ana@client.example>'
+    assert gmail.reply_to([mine], "me@corp.example") == "Ana <ana@client.example>, b@client.example"
+    ana["payload"]["headers"].append({"name": "Reply-To", "value": "ventas@client.example"})
+    assert gmail.reply_to([ana, mine], "me@corp.example") == "ventas@client.example"
+    assert gmail.reply_to([], "me@corp.example") == ""
+
+
+def test_folded_quoted_recipient_is_stored_raw_and_sent_whole(polar, bot, conn, email_id):
+    polar._gmail = svc = make([msg("m1", '"Pérez, Ana"\r\n <ana@client.example>', "me@corp.example")])
+    polar.deliver_pending()
+    assert para(bot.of("chat_postMessage")[0]["blocks"])[0] == "Para: ana@client.example"  # a comma in a name could pass for two people
+    polar.on_send(OWNER, email_id)
+    to = decode(svc.of("messages.send")[0]["body"]["raw"])["To"]
+    assert [(a.display_name, a.addr_spec) for a in to.addresses] == [("Pérez, Ana", "ana@client.example")]
+
+
+def test_show_addresses_is_one_clean_line():
+    assert gmail.show_addresses("ana@x.example") == "ana@x.example"
+    assert gmail.show_addresses('"Ana Pérez" <ana@x.example>, b@x.example') == "Ana Pérez <ana@x.example>, b@x.example"
+    assert gmail.show_addresses('"Ana & Co\n*x*\u202e" <ana@x.example>') == "Ana & Co *x* <ana@x.example>"
+    assert gmail.show_names('"Ana Pérez" <ana@x.example>, b@x.example') == "Ana Pérez, b@x.example"
+
+
+def test_a_display_name_cannot_pose_as_another_address():
+    for name in ("Ana <ana@client.example>,", "ana@client.example", "Ana, Beto", "Ana <!here>", "ana\u200b@client.example"):
+        header = '"%s" <evil@y.example>' % name
+        assert gmail.show_addresses(header) == gmail.show_names(header) == "evil@y.example"
+    padded = '"Ana%s" <evil@y.example>' % (" x" * 200)
+    shown = gmail.show_addresses(padded)
+    assert shown.endswith("… <evil@y.example>") and len(gmail.show_names(padded)) <= 40
+
+
+def mail_card(**k):
+    return dict({"id": "r1", "kind": "email", "status": "shown", "title": "T", "requester": "", "orig_name": "Yo",
+                 "email_to": '"Ana & Co" <ana@x.example>, b@x.example', "draft_text": "x", "final_text": "x", "result": {}}, **k)
+
+
+def test_mail_header_and_sent_line_name_the_recipient_not_the_last_writer():
+    assert blocks.header_text(mail_card()) == "✉️ Respuesta a Ana & Co, b@x.example · correo"
+    sent = mail_card(status="sent")
+    assert blocks.result_line(sent) == blocks.fallback_text(sent) == "✅ Enviado a Ana &amp; Co, b@x.example"
+    many = mail_card(status="sent", email_to=", ".join("persona%d@x.example" % i for i in range(20)))
+    assert len(blocks.result_line(many)) <= len("✅ Enviado a ") + 80
+
+
+def test_mail_without_stored_recipient_keeps_the_last_writer():
+    assert blocks.header_text(mail_card(email_to=None)) == "✉️ Respuesta a Yo · correo"
+    assert blocks.result_line(mail_card(email_to=None, status="sent")) == "✅ Enviado a Yo"
+
+
+def test_second_delivery_keeps_the_first_recipient(polar, bot, conn, email_id):
+    polar._gmail = svc = make()
+    bot.fail = "chat_postMessage"
+    polar.deliver_pending()
+    req = db.get(conn, email_id)
+    assert req["status"] == "pending" and req["email_to"] == "Ana Pérez <ana@client.example>"
+    svc.messages.append(msg("m4", "Otro <otro@other.example>", "me@corp.example", body="Nuevo"))
+    bot.fail = None
+    polar.deliver_pending()
+    req = db.get(conn, email_id)
+    assert req["status"] == "shown" and req["email_to"] == "Ana Pérez <ana@client.example>"
+    assert req["orig_name"] == "Otro" and req["orig_text"] == "Nuevo"  # the quote may refresh
+
+
+def test_send_after_a_failed_read_finds_the_recipient(polar, conn, email_id):
+    polar._gmail = svc = make()
+    read = svc.responses["threads.get"]
+    svc.responses["threads.get"] = _fails
+    polar.deliver_pending()
+    assert db.get(conn, email_id)["email_to"] is None
+    svc.responses["threads.get"] = read
+    polar.on_send(OWNER, email_id)
+    assert db.get(conn, email_id)["status"] == "sent"
+    assert decode(svc.of("messages.send")[0]["body"]["raw"])["To"] == "Ana Pérez <ana@client.example>"
+
+
+def test_recipient_header_cannot_add_markup_to_the_card(polar, bot, conn, email_id):
+    polar._gmail = make([msg("m1", '"Ana & Co\n*x*" <ana@x.example>', "me@corp.example")])
+    polar.deliver_pending()
+    el = next(e for b in bot.of("chat_postMessage")[0]["blocks"] if b["type"] == "context" for e in b["elements"])
+    assert el == {"type": "plain_text", "emoji": False, "text": "Para: Ana & Co *x* <ana@x.example>"}
+
+
+def test_old_db_gets_the_recipient_column(tmp_path):
+    conn = db.connect(tmp_path / "old.db")
+    rid = db.create_request(conn, "email", "T", "c", "s1", draft_text="x", target_thread_ts="T1")
+    conn.execute("ALTER TABLE requests DROP COLUMN email_to")
+    db.migrate(conn)
+    assert db.get(conn, rid)["email_to"] is None
 
 
 # -- polar thread ----------------------------------------------------------------------

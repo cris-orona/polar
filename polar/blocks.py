@@ -7,7 +7,7 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from polar import db, followups
+from polar import db, followups, gmail
 
 # Workspace URL for message permalinks, e.g. https://myteam.slack.com (POLAR_SLACK_URL).
 SLACK_URL = (os.environ.get("POLAR_SLACK_URL") or "https://example.slack.com").rstrip("/")
@@ -116,9 +116,16 @@ def where(req: Dict[str, Any]) -> str:
     return "#" + name if name else "canal"
 
 
+def addressee(req: Dict[str, Any]) -> str:
+    """The name of who gets the reply. A mail names its recipient: the last writer can be another person or the owner."""
+    if req["kind"] == "email" and req.get("email_to"):
+        return clip(gmail.show_names(req["email_to"]), 80)
+    return req.get("orig_name") or ""
+
+
 def header_text(req: Dict[str, Any]) -> str:
-    if req["kind"] in db.REPLY_KINDS and req.get("orig_name"):
-        return clip(f"{icon(req)} Respuesta a {req['orig_name']} · {where(req)}", 150)
+    if req["kind"] in db.REPLY_KINDS and addressee(req):
+        return clip(f"{icon(req)} Respuesta a {addressee(req)} · {where(req)}", 150)
     if req["kind"] == "questions":
         return clip(f"📝 Preguntas · {req['title']}", 150)
     return clip(f"{icon(req)} {req['title']}", 150)
@@ -234,6 +241,10 @@ def _head(req: Dict[str, Any]) -> List[Dict[str, Any]]:
     body_max: Optional[int] = None
     if req["kind"] in db.REPLY_KINDS:
         room, body_max = reply_room(req)
+        if req.get("email_to"):  # plain_text: a header of another person can hold no markup or mention
+            blocks.append({"type": "context", "elements": [
+                {"type": "plain_text", "emoji": False,
+                 "text": "Para: " + clip(gmail.show_addresses(req["email_to"]), 300)}]})
         if req.get("email_cc"):
             blocks.append({"type": "context", "elements": [
                 {"type": "mrkdwn", "text": "Cc: " + clip(req["email_cc"], 300)}]})
@@ -538,7 +549,10 @@ def _result_line(req: Dict[str, Any]) -> str:
     """One line for a decided card."""
     status, res = req["status"], req.get("result") or {}
     if status == "sent":
-        to = req.get("orig_name") or (f"#{req['orig_channel_name']}" if req.get("orig_channel_name") else (
+        to = addressee(req)
+        if req["kind"] == "email" and req.get("email_to"):
+            to = to.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        to = to or (f"#{req['orig_channel_name']}" if req.get("orig_channel_name") else (
             "su correo" if req["kind"] == "email" else "su canal"))
         link = res.get("permalink")
         edited = bool(req.get("final_text")) and req.get("final_text") != req.get("draft_text")

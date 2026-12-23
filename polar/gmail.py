@@ -9,16 +9,19 @@ from __future__ import annotations
 import base64
 import warnings
 import html
+import logging
 import os
 import re
 import sys
 import time
 from datetime import datetime
 from email.message import EmailMessage
-from email.utils import parseaddr
-from typing import Any, Dict, List, Optional
+from email.utils import getaddresses, parseaddr
+from typing import Any, Dict, List, Optional, Tuple
 
 from polar import db
+
+log = logging.getLogger("polar")
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -194,8 +197,54 @@ def thread_link(thread_id: str) -> str:
     return "https://mail.google.com/mail/u/0/#all/" + thread_id
 
 
+def reply_to(msgs: List[Dict[str, Any]], me: str) -> str:
+    """Who a reply in this thread goes to, as one header line: the sender of the last message that is not from the
+    owner, or, when only the owner wrote, the people of the last message. "" when there is nobody."""
+    other = next((h for h in map(_headers, reversed(msgs))
+                  if parseaddr(h.get("from", ""))[1].lower() != me.lower()), None)
+    if other is not None:
+        to = other.get("reply-to") or other.get("from", "")
+    else:  # the owner wrote last: write to the same people again
+        to = _headers(msgs[-1]).get("to", "") if msgs else ""
+    return " ".join(to.split())  # a folded header is one line
+
+
+NAME_MAX = 40  # a longer display name could push the address out of a clipped line
+
+
+def _printable(text: str) -> str:
+    """One line with no control characters."""
+    return "".join(c for c in " ".join((text or "").split()) if c.isprintable())
+
+
+def _people(value: str) -> List[Tuple[str, str]]:
+    """(display name or "", address) for each person of an address header. The sender writes the name, so a name that
+    could pass for an address or for a second person (@ < > ,) is left out."""
+    out = []
+    for name, addr in getaddresses([" ".join((value or "").split())]):
+        name = _printable(name)
+        if re.search(r"[@<>,]", name):
+            name = ""
+        if len(name) > NAME_MAX:
+            name = name[:NAME_MAX - 1].rstrip() + "…"
+        if addr:
+            out.append((name, _printable(addr)))
+    return out
+
+
+def show_addresses(value: str) -> str:
+    """An address header as people read it: «Ana Pérez <ana@x.mx>, b@x.mx»."""
+    return ", ".join("%s <%s>" % (n, a) if n else a for n, a in _people(value)) or _printable(value)
+
+
+def show_names(value: str) -> str:
+    """Only the names of an address header, and the address of a person with no name: «Ana Pérez, b@x.mx»."""
+    return ", ".join(n or a for n, a in _people(value)) or _printable(value)
+
+
 def quote_info(svc: Any, thread_id: str) -> Dict[str, str]:
-    """The last message of a thread, for the card: orig_name, orig_time, orig_text, orig_permalink, subject."""
+    """The last message of a thread, for the card: orig_name, orig_time, orig_text, orig_permalink, subject; and
+    email_to, who the reply goes to."""
     msgs = get_thread(svc, thread_id).get("messages") or []
     if not msgs:
         return {}
@@ -208,9 +257,14 @@ def quote_info(svc: Any, thread_id: str) -> Dict[str, str]:
                                       ).strftime("%d/%m %H:%M")
     except (KeyError, ValueError, TypeError):
         when = ""
+    try:
+        to = reply_to(msgs, owner_address(svc))
+    except Exception as exc:  # the quote is still good; the card shows no «Para» and the send finds it
+        log.warning("email recipient failed: %s", error_code(exc))
+        to = ""
     return {"orig_name": name or addr or None, "orig_time": when,
             "orig_text": " ".join(body_text(last).split())[:300] or " ".join(last.get("snippet", "").split())[:300],
-            "orig_permalink": thread_link(thread_id), "subject": h.get("subject", "")}
+            "orig_permalink": thread_link(thread_id), "subject": h.get("subject", ""), "email_to": to}
 
 
 # -- inbox: new mail for the router ------------------------------------------------------
@@ -525,21 +579,16 @@ def to_html(text: str) -> str:
     return "\n".join(out)
 
 
-def build_reply(svc: Any, thread_id: str, text: str, cc: Optional[str] = None) -> Dict[str, Any]:
-    """The Gmail message body {raw, threadId} for a reply in a thread."""
+def build_reply(svc: Any, thread_id: str, text: str, cc: Optional[str] = None,
+                to: Optional[str] = None) -> Dict[str, Any]:
+    """The Gmail message body {raw, threadId} for a reply in a thread. `to`: the recipient the card showed; without
+    it, the thread says who (reply_to)."""
     t = get_thread(svc, thread_id, "metadata")
     msgs = t.get("messages") or []
     if not msgs:
         raise ValueError("el hilo no tiene mensajes")
-    me = owner_address(svc).lower()
-    last = msgs[-1]
-    h = _headers(last)
-    other = next((m for m in reversed(msgs) if parseaddr(_headers(m).get("from", ""))[1].lower() != me), None)
-    if other is not None:
-        oh = _headers(other)
-        to = oh.get("reply-to") or oh.get("from", "")
-    else:  # the owner wrote last: write to the same people again
-        to = h.get("to", "")
+    h = _headers(msgs[-1])
+    to = to or reply_to(msgs, owner_address(svc))
     if not to:
         raise ValueError("no encuentro a quién responder")
     subject = h.get("subject", "")
@@ -565,8 +614,9 @@ def create_draft(svc: Any, thread_id: str, text: str, cc: Optional[str] = None) 
     return svc.users().drafts().create(userId="me", body={"message": body}).execute()["id"]
 
 
-def send_reply(svc: Any, thread_id: str, text: str, cc: Optional[str] = None) -> Dict[str, str]:
-    body = build_reply(svc, thread_id, text, cc)
+def send_reply(svc: Any, thread_id: str, text: str, cc: Optional[str] = None,
+               to: Optional[str] = None) -> Dict[str, str]:
+    body = build_reply(svc, thread_id, text, cc, to)
     sent = svc.users().messages().send(userId="me", body=body).execute()
     return {"message_id": sent["id"], "thread_id": sent.get("threadId", thread_id),
             "permalink": thread_link(sent.get("threadId", thread_id))}
