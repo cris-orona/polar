@@ -88,7 +88,7 @@ def new_task(polar: Polar, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     loud = polar.tasks.notices_on()
     head, msg_ts = "", "web:" + uuid.uuid4().hex  # quiet mode: no notice, so no Slack thread
     if loud:
-        head = polar.tasks.say(OWNER_DM, None, "🖥️ Desde Mando: %s" % clip_title(text))
+        head = polar.tasks.say(OWNER_DM, None, "🖥️ Desde %s: %s" % (blocks.APP_NAME, clip_title(text)))
         if not head:
             return 502, {"ok": False, "error": "Slack no tomó el aviso; la tarea no se creó."}
         msg_ts = "web:" + head
@@ -98,7 +98,7 @@ def new_task(polar: Polar, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     if not tid:
         return 409, {"ok": False, "error": "Esa tarea ya existe."}
     if loud:
-        polar.tasks.say(OWNER_DM, head, polar.tasks.received("🧭 Recibido desde Mando."))
+        polar.tasks.say(OWNER_DM, head, polar.tasks.received("🧭 Recibido desde %s." % blocks.APP_NAME))
     return 200, {"ok": True, "status": "queued", "task": tid}
 
 

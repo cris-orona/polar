@@ -193,6 +193,7 @@ Edit the plist first (label, owner id, URLs).
 | `POLAR_WEB_PORT` | `8791` | Local web API port, bound to 127.0.0.1. `0` turns it off. |
 | `POLAR_WEB_ALLOW` | none | Comma list (`send`, `prod`) that enables gated web actions. |
 | `POLAR_WEB_URL` | none | Base URL of your web page (the web UI URL). Adds a "full report" link to report cards and links in reminders. |
+| `POLAR_APP_NAME` | `Mando` | Name of your web app in the Slack texts: cut mark, card links, «Editar en <name>», reminder digest and web task notices. |
 | `POLAR_UI_PORT` | none | Port of the web UI, bound to 127.0.0.1. Unset or `0`: the UI is off. |
 | `POLAR_UI_HOSTS` | none | Comma list of extra `Host` values the UI accepts (the host name of your reverse proxy). |
 | `POLAR_UI_OWNER` | none | When set, every UI request must carry this value in the owner header. |

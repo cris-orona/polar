@@ -12,9 +12,12 @@ from polar import db, followups, gmail
 # Workspace URL for message permalinks, e.g. https://myteam.slack.com (POLAR_SLACK_URL).
 SLACK_URL = (os.environ.get("POLAR_SLACK_URL") or "https://example.slack.com").rstrip("/")
 
+# Name of your web app in the Slack texts (POLAR_APP_NAME).
+APP_NAME = (os.environ.get("POLAR_APP_NAME") or "").strip() or "Mando"
+
 SECTION_LIMIT = 2900  # Slack allows 3000 characters in one text object
 SLACK_INPUT_MAX = 3000  # Slack: the most text one plain_text_input takes
-CUT_MARK = "… (texto entero en Mando)"
+CUT_MARK = "… (texto entero en %s)" % APP_NAME
 
 
 def clip(text: str, limit: int = SECTION_LIMIT) -> str:
@@ -371,7 +374,7 @@ def card_web_url(rid: str) -> Optional[str]:
 
 def mando_link(rid: str) -> str:
     url = card_web_url(rid)
-    return "<%s|Mando>" % url if url else "Mando"
+    return "<%s|%s>" % (url, APP_NAME) if url else APP_NAME
 
 
 def edit_button(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -383,7 +386,7 @@ def edit_button(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "text": {"type": "plain_text", "text": "Editar"}}
     url = card_web_url(rid)
     return {"type": "button", "action_id": "polar_link:edit", "url": url,
-            "text": {"type": "plain_text", "text": "Editar en Mando"}} if url else None
+            "text": {"type": "plain_text", "text": "Editar en %s" % APP_NAME}} if url else None
 
 
 def report_buttons(req: Dict[str, Any]) -> List[Dict[str, Any]]:

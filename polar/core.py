@@ -656,7 +656,7 @@ class Polar:
         if len(due) > REMINDER_MAX_LINES:
             lines.append("… y %d más" % (len(due) - REMINDER_MAX_LINES))
         if len(due) > 1:
-            lines.insert(0, "%d cartas te esperan en Mando" % len(due))
+            lines.insert(0, "%d cartas te esperan en %s" % (len(due), blocks.APP_NAME))
         try:
             channel = self.bot.conversations_open(users=self.owner_id)["channel"]["id"]
             resp = self.bot.chat_postMessage(channel=channel, text="\n".join(lines))
@@ -686,9 +686,8 @@ class Polar:
         not open: the owner reads where to edit the whole text."""
         if len(text) <= blocks.SLACK_INPUT_MAX:
             return False
-        url = blocks.card_web_url(rid)
         self._tell_owner(rid, "✏️ %s tiene %d caracteres y la ventana de Slack solo admite %d. Edita el texto entero en %s." % (
-            what, len(text), blocks.SLACK_INPUT_MAX, "<%s|Mando>" % url if url else "Mando"))
+            what, len(text), blocks.SLACK_INPUT_MAX, blocks.mando_link(rid)))
         return True
 
     def _open_modal(self, req: Dict[str, Any], trigger_id: str, view: Dict[str, Any], kind: str,

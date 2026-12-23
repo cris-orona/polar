@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from polar import db
+from polar import blocks, db
 from polar.core import Polar
 
 from .conftest import OWNER
@@ -216,3 +216,13 @@ def test_long_list_is_capped(polar, bot, conn):
     polar.sync_reminders(BASE + timedelta(minutes=31))
     lines = posts(bot)[0]["text"].split("\n")
     assert len(lines) == 10 and lines[-1] == "… y 3 más"
+
+
+def test_app_name_setting_names_the_app_in_links_and_reminders(polar, bot, conn, monkeypatch):
+    monkeypatch.setattr(blocks, "APP_NAME", "Desk")
+    monkeypatch.setenv("POLAR_WEB_URL", "https://web.example")
+    assert blocks.mando_link("r1") == "<https://web.example/?c=r1|Desk>"
+    for t in ("A", "B"):
+        shown(conn, title=t)
+    polar.sync_reminders(BASE + timedelta(minutes=31))
+    assert posts(bot)[0]["text"].startswith("2 cartas te esperan en Desk")

@@ -70,6 +70,14 @@ def test_mando_task_loud_when_on(polar, tk, bot, monkeypatch):
     assert texts(bot)[0].startswith("🖥️ Desde Mando") and "Recibido desde Mando" in texts(bot)[1]
 
 
+def test_web_task_notices_use_the_app_name(polar, tk, bot, monkeypatch):
+    monkeypatch.setenv("POLAR_TASK_NOTICES", "on")
+    monkeypatch.setattr(webapi.blocks, "APP_NAME", "Desk")
+    polar.tasks = tk
+    webapi.new_task(polar, {"action": "task", "text": "Revisa el drift"})
+    assert texts(bot)[0].startswith("🖥️ Desde Desk") and "Recibido desde Desk" in texts(bot)[1]
+
+
 def test_status_line_stores_text_but_posts_nothing(tk, bot, quiet):
     tk.on_message(msg("haz algo"))
     tid = tk.rows("task")[0]["id"]
