@@ -1,8 +1,8 @@
 """Loud failures: shell out to an alarm command that does not depend on Polar.
 
 POLAR_ALARM_BIN is the command (a path, or a path plus fixed arguments). Unset or missing: the alarm
-is only written to the log. The command is run as `<bin> --key K --title T --text X`.
-It never raises and never blocks the caller for long.
+is only written to the log. The command is run as `<bin> --key K --title T --text X`, plus `--repeat-min N` or `--clear`.
+It runs detached: it can take a long time (a push, then a message), so the caller does not wait for it. It never raises.
 """
 from __future__ import annotations
 
@@ -15,23 +15,28 @@ from typing import Deque, Optional
 from collections import deque
 
 log = logging.getLogger("polar")
-TIMEOUT = 20
 
 
-def alarm(key: str, title: str, text: str = "") -> bool:
-    """Raise one alarm. True when the command ran and exited 0. Never raises."""
+def alarm(key: str, title: str, text: str = "", repeat_min: Optional[int] = None, clear: bool = False) -> bool:
+    """Raise one alarm. `repeat_min`: the key stays quiet for that long after it rang. `clear`: the recovery notice
+    of `key`; the command sends it only when the key rang. True when the command started: the command itself keeps the
+    limit of each key and records only a push that worked, so call it at every look. Never raises."""
     raw = (os.environ.get("POLAR_ALARM_BIN") or "").strip()
     if not raw:
-        log.warning("alarm (no POLAR_ALARM_BIN): %s [%s]", title, key)
+        if not clear:  # a recovery notice is not an alarm: nothing to write
+            log.warning("alarm (no POLAR_ALARM_BIN): %s [%s]", title, key)
         return False
     try:
         cmd = shlex.split(raw) + ["--key", key, "--title", title]
         if text:
             cmd += ["--text", text[:400]]
-        ok = subprocess.run(cmd, capture_output=True, timeout=TIMEOUT).returncode == 0
-        if not ok:
-            log.warning("alarm command failed: %s [%s]", title, key)
-        return ok
+        if clear:
+            cmd.append("--clear")
+        elif repeat_min:
+            cmd += ["--repeat-min", str(repeat_min)]
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True
     except Exception as exc:  # a broken alarm must not break Polar
         log.error("alarm failed (%s): %s [%s]", type(exc).__name__, title, key)
         return False

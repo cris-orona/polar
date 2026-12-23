@@ -1,6 +1,7 @@
 """Loud failures: the alarm helper, the canary marker and the wired call sites."""
 import json
 import stat
+import time
 
 import pytest
 
@@ -21,6 +22,17 @@ def rec(monkeypatch, tmp_path):
     return out
 
 
+def lines(out, n=1):
+    """The first n calls of the fake command: it runs detached, so wait for it."""
+    end = time.time() + 10
+    while time.time() < end:
+        got = out.read_text().splitlines() if out.exists() else []
+        if len(got) >= n:
+            return got
+        time.sleep(0.02)
+    raise AssertionError("the alarm command did not run")
+
+
 def test_noop_when_unset(monkeypatch):
     monkeypatch.delenv("POLAR_ALARM_BIN", raising=False)
     assert alarm.alarm("k", "t") is False
@@ -28,8 +40,32 @@ def test_noop_when_unset(monkeypatch):
 
 def test_runs_command_with_key_and_title(rec):
     assert alarm.alarm("polar:x", "Titulo", "texto") is True
-    line = rec.read_text()
+    line = lines(rec)[0]
     assert "--key polar:x" in line and "--title Titulo" in line and "--text texto" in line
+
+
+def test_repeat_and_clear_arguments(rec):
+    alarm.alarm("k", "T", repeat_min=360)
+    first = lines(rec)[0]
+    alarm.alarm("k", "T", repeat_min=360, clear=True)
+    second = lines(rec, 2)[1]
+    assert first.endswith("--repeat-min 360") and second.endswith("--clear") and "--repeat-min" not in second
+
+
+def test_a_slow_command_does_not_hold_the_caller(monkeypatch, tmp_path):
+    done = tmp_path / "done"
+    monkeypatch.setenv("POLAR_ALARM_BIN", "/bin/sh -c 'sleep 1; echo end >> %s'" % done)
+    t = time.time()
+    assert alarm.alarm("k", "t") is True
+    assert time.time() - t < 0.9
+    assert lines(done) == ["end"]  # and it runs to its end
+
+
+def test_unset_clear_writes_nothing(monkeypatch, caplog):
+    monkeypatch.delenv("POLAR_ALARM_BIN", raising=False)
+    with caplog.at_level("WARNING", logger="polar"):
+        assert alarm.alarm("k", "T", clear=True) is False
+    assert caplog.text == ""
 
 
 def test_unset_only_logs(monkeypatch, caplog):
@@ -57,7 +93,7 @@ def test_approved_reply_that_fails_alarms_at_once(polar, user, conn, rec):
     user.fail = "chat_postMessage"
     polar.on_send(OWNER, rid)
     assert db.get(conn, rid)["status"] == "failed"
-    assert "--key polar:send-failed" in rec.read_text()
+    assert "--key polar:send-failed" in lines(rec)[0]
 
 
 def test_sent_reply_does_not_alarm(polar, conn, rec):
@@ -72,7 +108,7 @@ def test_recover_alarms_for_interrupted_send(polar, conn, rec):
     rid = db.create_request(conn, "reply", "R", "c", "s1", draft_text="hola", target_channel="C1")
     conn.execute("UPDATE requests SET status='sending' WHERE id=?", (rid,))
     polar.recover()
-    assert "polar:send-failed" in rec.read_text()
+    assert "polar:send-failed" in lines(rec)[0]
 
 
 # -- canary card

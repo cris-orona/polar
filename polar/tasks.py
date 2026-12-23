@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from polar import blocks, db, files
+from polar import alarm, blocks, db, files
 
 log = logging.getLogger("polar")
 
@@ -166,6 +166,10 @@ FOLLOW_QUIET = 120           # follow_bus leaves a row alone for 2 min after any
 LAPTOP_CLOSE_GRACE = 600     # a laptop task is «done» by the bus only 10 min after the session ended
 COORD_CHECK_EVERY = 300      # seconds between two looks at the coord-tick heartbeat
 COORD_STALE = 15 * 60        # coord-tick ticks every 20 s: 15 min without a beat means it stopped
+COORD_PUSH_REPEAT = 360      # minutes: while it stays stopped the phone rings again after this long
+COORD_ALARM = "coord-tick:stopped"  # alarm key; a second watcher that uses it too rings only once
+COORD_RANG = "coord_rang"    # meta: looks left that send «Ya volvió»; only after Polar itself rang «Se paró»
+COORD_CLEAR_LOOKS = 3        # the command runs detached, so its result is not known; it sends the notice once per ring
 COORD_REPEAT = 2 * 3600      # at most one alarm DM per 2 h while it stays stopped
 CATCHUP_EVERY = 300          # seconds between two catch-up reads of the owner's DM (top level)
 CATCHUP_THREADS_EVERY = 900  # seconds between two catch-up reads that also read the open threads
@@ -1489,7 +1493,8 @@ class Tasks:
 
     def watch_coord(self, now: Optional[float] = None) -> None:
         """Watch the watcher: coord-tick touches its heartbeat on each tick. When the beat is stale, DM the owner
-        (at most once per COORD_REPEAT), and once more when it beats again. No heartbeat file: not installed, quiet."""
+        (at most once per COORD_REPEAT) and ring the phone, and once more when it beats
+        again. No heartbeat file: not installed, quiet."""
         now = time.time() if now is None else now
         if now - self._coord_checked < COORD_CHECK_EVERY:
             return
@@ -1499,10 +1504,19 @@ class Tasks:
         except OSError:
             return
         if age < COORD_STALE:
+            left = db.get_meta(self.conn, COORD_RANG) or 0
+            if left > 0 and alarm.alarm(COORD_ALARM, "Ya volvió: el coordinador del servidor",
+                                        "Funciona otra vez. No tienes que hacer nada.", clear=True):
+                db.set_meta(self.conn, COORD_RANG, left - 1 or None)
             if self._coord_alert_at is not None:
                 self._coord_alert_at = None
                 self.say(OWNER_DM, None, "✅ Watchdog: coord-tick volvió a correr en %s." % SERVER_LABEL)
             return
+        db.set_meta(self.conn, COORD_RANG, COORD_CLEAR_LOOKS)
+        # each look: the command keeps the key quiet for COORD_PUSH_REPEAT, and a push that failed is tried again
+        alarm.alarm(COORD_ALARM, "Se paró el coordinador del servidor",
+                    f"No se reparten mensajes ni se despiertan sesiones. Reinicia {COORD_TICK_LABEL} en {SERVER_LABEL}.",
+                    repeat_min=COORD_PUSH_REPEAT)
         if self._coord_alert_at is not None and now - self._coord_alert_at < COORD_REPEAT:
             return
         self._coord_alert_at = now

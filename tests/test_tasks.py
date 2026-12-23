@@ -4,7 +4,7 @@ import os
 import pytest
 import time
 
-from polar import blocks, cli, db
+from polar import blocks, cli, db, tasks
 from polar.tasks import Tasks, clip_title, parse_free_gb, split_items
 from tests.conftest import OWNER
 
@@ -865,6 +865,34 @@ def test_watch_coord_alarm_once_then_recovered(tk, bot, monkeypatch, tmp_path):
     assert "volvió" in _posts(bot)[-1] and len(_posts(bot)) == 3
     tk.watch_coord(now=20000 + 600)
     assert len(_posts(bot)) == 3
+
+
+def test_watch_coord_rings_the_phone_and_clears(tk, bot, monkeypatch, tmp_path):
+    rang, ok = [], [True]
+    monkeypatch.setattr(tasks.alarm, "alarm",
+                        lambda key, title, text="", repeat_min=None, clear=False:
+                        rang.append((key, title, repeat_min, clear)) or ok[0])
+    tk._coord_checked = 0.0
+    hb = tmp_path / "heartbeat"
+    hb.write_text("")
+    os.utime(hb, (1000, 1000))
+    monkeypatch.setenv("POLAR_COORD_HEARTBEAT", str(hb))
+    back = ("coord-tick:stopped", "Ya volvió: el coordinador del servidor", None, True)
+    stop = ("coord-tick:stopped", "Se paró el coordinador del servidor", 360, False)
+    tk.watch_coord(now=1000 + 60)           # a good look after a start: Polar rang nothing, so no «Ya volvió»
+    tk.watch_coord(now=1000 + 400)
+    assert rang == []
+    tk.watch_coord(now=1000 + 20 * 60)      # stopped: rings at once; harness-alarm keeps the key quiet for 6 h
+    assert rang == [stop]
+    tk2 = tasks.Tasks.__new__(tasks.Tasks)  # Polar starts again: the mark is in the database
+    tk2.__dict__.update(tk.__dict__, _coord_checked=0.0, _coord_alert_at=None)
+    ok[0] = False
+    looks = [20000 + 400 * n for n in range(6)]
+    for n, at in enumerate(looks):          # a notice that did not start is tried again; then a few looks, and quiet
+        os.utime(hb, (at, at))
+        tk2.watch_coord(now=at + 60)
+        ok[0] = True
+    assert rang[1:] == [back] * (1 + tasks.COORD_CLEAR_LOOKS)
 
 
 def test_watch_coord_waits_after_start(tk, bot, monkeypatch, tmp_path):
