@@ -290,6 +290,19 @@ def build_parser() -> argparse.ArgumentParser:
                          "Sonnet; build (code, design, money or permission logic, unclear scope) on Opus. "
                          "Not given: Opus")
 
+    to = sub.add_parser("task-open", help="the leader session opens a task for the owner (no triage, no notice)")
+    to.add_argument("--title", required=True)
+    to.add_argument("--text-file", required=True, help="the task; - reads stdin")
+    to.add_argument("--requester", default="",
+                    help='"<session id> <tmux or pane name>" of the leader, for the place of the answer. Not '
+                         "given: this session. The id must be the one of the session that runs the command")
+    to.add_argument("--where", choices=["server", "laptop"], default="server",
+                    help="server (default, at once) or laptop (with grace; browser or local Supabase)")
+    to.add_argument("--tier", choices=["routine", "build"], default=None,
+                    help="routine starts on Sonnet; build on Opus. Not given: Opus")
+    to.add_argument("--area", choices=["work", "personal"], default=None,
+                    help="the folder of the new session. Not given: the area of the leader's task")
+
     td = sub.add_parser("task-done", help="the laptop tab of task <id> closed")
     td.add_argument("id")
 
@@ -596,11 +609,17 @@ def _parent_pid(pid: int) -> Optional[int]:
         return None
 
 
-def find_session_id() -> str:
-    """The Claude session id: env first, then the session file of a parent process."""
+def find_session_id(live_first: bool = False) -> str:
+    """The Claude session id: env first, then the session file of a parent process. With `live_first` the file goes
+    first, as agent-bus does: the env id is the one the session started with, and after /clear it is an old one."""
     sid = os.environ.get("POLAR_SESSION_ID", "").strip()
-    if sid:
-        return sid
+    if live_first:
+        return _process_session_id() or sid
+    return sid or _process_session_id()
+
+
+def _process_session_id() -> str:
+    """The id in the session file of a parent process (~/.claude/sessions/<pid>.json), else empty."""
     pid: Optional[int] = os.getppid()
     for _ in range(8):
         if not pid or pid <= 1:
@@ -977,6 +996,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                       "read, a screenshot or an approved text.", file=sys.stderr)
             _out({"id": tid, "where": "laptop", "status": "queued"})
             return 0 if tid else 1
+        if args.cmd == "task-open":
+            from polar.tasks import Tasks
+            text = sys.stdin.read() if args.text_file == "-" else open(args.text_file).read()
+            if not text.strip():
+                print("polar: empty task text", file=sys.stderr)
+                return 2
+            import sqlite3
+            try:  # the caller says who it is (its live id, as the bus has it), not the --requester text
+                tid = Tasks(db.connect(), None, "").create_leader_task(args.title, text, find_session_id(live_first=True),
+                                                                      args.requester, args.where, args.tier, args.area)
+            except (ValueError, sqlite3.Error) as e:  # a locked database refuses too
+                print("polar: " + str(e), file=sys.stderr)
+                return 2
+            if not tid:
+                print("polar: no pude crear la tarea", file=sys.stderr)
+                return 2
+            _out({"id": tid, "where": args.where, "status": "queued"})
+            return 0
         if args.cmd == "task-done":
             from polar.tasks import Tasks
             ok = Tasks(db.connect(), None, "").task_done(args.id)

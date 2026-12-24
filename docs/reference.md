@@ -293,6 +293,8 @@ bin/polar tasks [--json] [--status running]   # id, title, status, tmux, session
 bin/polar queue --json                        # queued tasks for the laptop (id, text, title, thread_ts, created_at)
 bin/polar claim <id> --host laptop --tab <label> --session <sid> [--pane <p>]  # exit 1 when not queued
 bin/polar task-done <id>                      # the laptop tab closed
+bin/polar task-open --title T --text-file F [--where server|laptop] [--tier routine|build] [--area work|personal]
+                                              # the leader session opens a task (see below)
 bin/polar steers                              # undelivered laptop steering (JSON list)
 bin/polar triage --json                       # tasks that wait for a match (id, text, thread_ts)
 bin/polar triage-set <id> --match <session_id> --label "tab 3 · title" --confidence high|medium --reason "…"
@@ -305,6 +307,22 @@ bin/polar steer-done <id>                     # the laptop delivered it; Polar p
 
 Sessions call it with `ssh <server> <polar>/bin/polar …`.
 `ask` prints `{"id": "…"}`. Reply text has a limit of 2600 characters.
+
+### Tasks that the leader session opens
+
+`polar task-open` creates a normal owner task, queued with no triage and no notice when it is created.
+
+- Only the session that holds the bus lane `leader` (`agent-bus lane who`) may call it. Polar reads the caller's
+  session id itself (the session file of its process first, then `POLAR_SESSION_ID`, as agent-bus does) and refuses a
+  `--requester` of another session. With no answer from the bus it refuses (exit 2). The check stops a session that
+  calls it by mistake. It is no lock: the leader's own subagents pass it, and so does a process that sets
+  `POLAR_SESSION_ID` or `AGENT_BUS_BIN` by hand.
+- Limits (exit 2): 5 such tasks queued or running (a parked task that runs again is not counted) and 20 in 24 h. They
+  are constants in `polar/tasks.py`, not environment values.
+- With `--where laptop` the laptop claims first, the server after the grace.
+- The task row has `msg_ts` `leader:<12 hex>`. The first line of the task tells its session how to send the result to
+  the leader. When the start fails on the server, Polar tells the leader (not when the laptop claims the task and fails
+  to start it).
 
 ## Tokens
 

@@ -350,6 +350,11 @@ def default_sh(argv: List[str], timeout: float = 15) -> Tuple[Optional[int], str
 HANDOFF_SID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")  # a Claude session id in --requester
 HANDOFF_STEP_KEY = re.compile(r"next([1-3]?)")  # --approved <report>:next or :next2, a follow-up the owner started
 HANDOFF_APPROVAL_DAYS = 7  # an approval card older than this does not open a write step of a handoff
+LEADER_MARK = "leader:"  # msg_ts of a `polar task-open` task: a claim overwrites `requester`, nothing changes msg_ts
+LEADER_LANE = "leader"  # the bus lane of the leader session. Not from the environment: the caller sets its own
+LEADER_LANE_TIMEOUT = 5  # seconds for `agent-bus lane who`
+LEADER_OPEN_MAX = 5  # tasks of the leader that wait or run at once
+LEADER_DAY_MAX = 20  # tasks of the leader in 24 hours
 
 
 class Tasks:
@@ -798,6 +803,103 @@ class Tasks:
                 self.conn.execute("UPDATE requests SET result_json=json_remove(result_json,?) WHERE id=?",
                                   (slot, ok["id"]))
         return tid
+
+    def check_leader(self, sid: str) -> None:
+        """Raise ValueError unless the bus says that `sid` holds the leader lane. Fails closed: no bus, no
+        `lane` command, a timeout or odd output refuse too, with the cause in the message."""
+        cause = ""
+        if not sid:
+            cause = "no sé qué sesión llama"
+        else:
+            rc, out = self.sh([self.bus_bin(), "lane", "who", LEADER_LANE, "--json"], LEADER_LANE_TIMEOUT)
+            if rc is None:
+                cause = "agent-bus no respondió o no está instalado"
+            elif rc == 3:
+                cause = "nadie tiene el carril"
+            elif rc != 0:
+                cause = "agent-bus lane who salió con código %d" % rc
+            else:
+                try:
+                    holder = json.loads(out)["holder"]
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    cause = "respuesta de agent-bus ilegible"
+                else:
+                    if isinstance(holder, str) and holder.lower() == sid:
+                        return
+                    cause = "el carril es de otra sesión" if holder else "nadie tiene el carril"
+        raise ValueError("solo la sesión líder abre tareas (carril «%s»). Para un paso en la laptop usa polar "
+                         "handoff; para trabajo de una iniciativa agrega un punto con agent-bus initiative item "
+                         "add. (%s)" % (LEADER_LANE, cause))
+
+    def create_leader_task(self, title: str, text: str, caller: str, requester: str = "", where: str = "server",
+                           tier: Optional[str] = None, area: Optional[str] = None) -> Optional[str]:
+        """A normal queued task (no triage, no notice when it is created) that the leader session opens for the
+        owner. `caller` is the session that runs the command, as the CLI found it (never the --requester text):
+        only the holder of the bus lane may open one, within two limits: tasks that wait or run, and tasks of the
+        last 24 hours. `where` is as in triage_set: server, or laptop (the laptop claims it first, the server takes
+        it after the grace). Raises ValueError with the reason."""
+        caller = (caller or "").strip().lower()
+        sid = caller if HANDOFF_SID.fullmatch(caller) else ""
+        parts = (requester or "").split()
+        if parts and parts[0].lower() != caller:
+            raise ValueError("--requester nombra otra sesión: la sesión que llama se identifica sola.")
+        if where not in WHERE_VALUES:
+            raise ValueError("--where es server o laptop")
+        back = parts[1] if len(parts) > 1 else ""
+        self.check_leader(sid)
+        mark = uuid.uuid4().hex[:12]
+        # One line, and first: the laptop launcher joins the lines of a task text and cuts it at 3,000 characters.
+        body = ("[Tarea abierta por el líder (sesión %s) a petición del dueño. Al terminar, escribe el resultado "
+                "(máx. 15 líneas) en un archivo y mándalo al líder: ~/.local/bin/agent-bus deliver %s --ref task:%s "
+                "--from task%s --text-file <archivo> . Código de salida 0 = el bus lo tiene (le llega aunque el "
+                "líder esté estacionado o cerrado); otro código = dilo en tu informe. Luego termina con tu polar "
+                "report de siempre.]\n\n%s"
+                % (sid[:8], sid, mark, " --place " + shlex.quote(back) if back else "", text.strip()))
+        since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        mine = "SELECT COUNT(*) AS n FROM tasks WHERE kind='task' AND msg_ts LIKE ?"
+        self.conn.execute("BEGIN IMMEDIATE")  # two calls at once must not both pass a limit
+        try:
+            # «parked» stays for ever and uses no slot: only a task that waits or runs counts as open.
+            opened = self.conn.execute(mine + " AND status IN ('queued','running')",
+                                       (LEADER_MARK + "%",)).fetchone()["n"]
+            if opened >= LEADER_OPEN_MAX:
+                raise ValueError("límite de tareas del líder en cola o corriendo: %d de %d; dile al dueño antes "
+                                 "de abrir más." % (opened, LEADER_OPEN_MAX))
+            today = self.conn.execute(mine + " AND created_at>?", (LEADER_MARK + "%", since)).fetchone()["n"]
+            if today >= LEADER_DAY_MAX:
+                raise ValueError("límite de tareas del líder en 24 h: %d de %d; dile al dueño antes de abrir "
+                                 "más." % (today, LEADER_DAY_MAX))
+            tid = self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", LEADER_MARK + mark,
+                               where_hint=where, requester=" ".join([sid] + parts[1:]),  # the id as the bus has it
+                               area=area or self.area_of_session(sid), tier=tier)
+        except BaseException:
+            try:
+                self.conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass  # SQLite already rolled it back (disk full): keep the first error
+            raise
+        self.conn.execute("COMMIT")
+        return tid
+
+    def tell_leader(self, t: Dict[str, Any], why: str) -> None:
+        """A task of the leader did not start: tell the leader, which waits for a result that will not come.
+        Best effort; the owner still gets the notice of the failed start."""
+        if not str(t.get("msg_ts") or "").startswith(LEADER_MARK):
+            return
+        parts = str(t.get("requester") or "").split()
+        if not (parts and HANDOFF_SID.fullmatch(parts[0])):
+            return
+        argv = [self.bus_bin(), "deliver", parts[0], "--from", "task", "--ref", "task-failed:" + str(t["id"]),
+                "--text", "Polar: la tarea %s «%s» que abriste no arrancó (%s). No va a mandar resultado."
+                % (t["id"], t.get("title") or "", why)]
+
+        def go() -> None:
+            try:
+                self.sh(argv, BUS_TIMEOUT)
+            except Exception as e:  # best effort
+                log.warning("tell_leader %s: %s", t.get("id"), type(e).__name__)
+
+        self.spawn(go)  # `deliver` may wake a session and take minutes: never inside the daemon's tick
 
     def create_agent_task(self, channel: str, thread_ts: str, text: str,
                           where: str = DEFAULT_WHERE, msg_ts: Optional[str] = None) -> Optional[str]:
@@ -1737,24 +1839,33 @@ class Tasks:
         if not claude:
             self.update(t["id"], status="failed", finished_at=db.now_iso())
             self.say(t["channel"], t["thread_ts"], "⚠️ No encuentro claude en %s." % SERVER_LABEL)
+            self.tell_leader(t, "no encuentro claude en %s" % SERVER_LABEL)
             return False
         # Take the task first: the laptop may claim it in the same moment (overflow). Only one of the two wins.
         cur = self.conn.execute("UPDATE tasks SET status='running', updated_at=? WHERE id=? AND kind='task'"
                                 " AND status='queued'", (db.now_iso(), t["id"]))
         if cur.rowcount != 1:
             return False
-        work.mkdir(parents=True, exist_ok=True)
-        self.ensure_trust(work)
-        sid = str(uuid.uuid4())
-        brief = fill_thread(BRIEF + (ROUTINE_LINE if t.get("tier") == "routine" else ""), t["thread_ts"],
-                            id=t["id"], text=t["text"],
-                            channel=OWNER_DM, session=sid,
-                            polar_bin=POLAR_BIN, where=SERVER_NAME or "a headless server",
-                            extra_rules=_extra_rules())
-        bdir = db.data_dir() / "briefs"
-        bdir.mkdir(parents=True, exist_ok=True)
-        bfile = bdir / (name + ".txt")
-        bfile.write_text(brief)
+        try:  # the task is ours now: a start that cannot write its files ends as failed, it does not stay «running»
+            work.mkdir(parents=True, exist_ok=True)
+            self.ensure_trust(work)
+            sid = str(uuid.uuid4())
+            brief = fill_thread(BRIEF + (ROUTINE_LINE if t.get("tier") == "routine" else ""), t["thread_ts"],
+                                id=t["id"], text=t["text"],
+                                channel=OWNER_DM, session=sid,
+                                polar_bin=POLAR_BIN, where=SERVER_NAME or "a headless server",
+                                extra_rules=_extra_rules())
+            bdir = db.data_dir() / "briefs"
+            bdir.mkdir(parents=True, exist_ok=True)
+            bfile = bdir / (name + ".txt")
+            bfile.write_text(brief)
+        except OSError as e:
+            log.warning("launch %s: %s", t["id"], type(e).__name__)
+            self.update(t["id"], status="failed", finished_at=db.now_iso())
+            self.say(t["channel"], t["thread_ts"],
+                     "⚠️ No pude preparar la sesión en %s (%s)." % (SERVER_LABEL, type(e).__name__))
+            self.tell_leader(t, "no pude preparar la sesión en %s" % SERVER_LABEL)
+            return False
         path_env = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin",
                                     "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
         extra = os.environ.get("POLAR_CLAUDE_ARGS", "--permission-mode auto")  # same mode as laptop sessions
@@ -1766,6 +1877,7 @@ class Tasks:
         if rc != 0:
             self.update(t["id"], status="failed", finished_at=db.now_iso())
             self.say(t["channel"], t["thread_ts"], "⚠️ No pude abrir la sesión en %s." % SERVER_LABEL)
+            self.tell_leader(t, "no pude abrir la sesión en %s" % SERVER_LABEL)
             return False
         self.update(t["id"], status="running", tmux=name, session_id=sid, started_at=db.now_iso())
         self.status_line(t["id"], "▶️ Abrí \"%s\" en %s (%s). En la laptop aparece como pestaña ☁️." % (
