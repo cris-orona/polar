@@ -10,6 +10,7 @@ import tempfile
 import time
 import re
 import sys
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from polar import db
@@ -93,6 +94,9 @@ def build_parser() -> argparse.ArgumentParser:
         a.add_argument("--replaces", metavar="ID",
                        help="id of your earlier card that this card replaces (after «Pedir cambios»); "
                             "the old card closes as «Reemplazada»")
+        if kind in ("decision", "questions"):
+            a.add_argument("--new", action="store_true",
+                           help="send the card although a similar one exists: it is a different question")
         a.add_argument("--requester", default="")
         a.add_argument("--requester-label", default="",
                        help="session topic shown as «Sesión: …» on the card")
@@ -312,6 +316,67 @@ def _replace_old(args: argparse.Namespace, new_id: str) -> None:
     """Close the old card named by --replaces. Do nothing when it is not replaceable."""
     if args.replaces:
         db.mark_replaced(db.connect(), args.replaces)
+
+
+ANSWER_CHARS = 200
+SIMILAR_SHOWN = 3
+TASK_REQUESTER = re.compile(r"task-[0-9a-f]{8}")
+
+
+def _age(created_at: str) -> str:
+    then = datetime.strptime(created_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    mins = max(0, int((datetime.now(timezone.utc) - then).total_seconds() // 60))
+    if mins < 60:
+        return "%d min" % mins
+    return "%d h" % (mins // 60) if mins < 48 * 60 else "%d d" % (mins // 1440)
+
+
+def check_replaces(rid: str, has_new: bool) -> Optional[str]:
+    """The reason that `--replaces rid` cannot work, or None. Without it a second card appears and nothing says so."""
+    conn = db.connect()
+    row = conn.execute("SELECT status FROM requests WHERE id=?", (rid,)).fetchone()
+    if row and row["status"] in db.REPLACEABLE:
+        return None
+    resend = "send it without --replaces" + (" and with --new" if has_new else "")
+    if not row:
+        return ("polar: --replaces %s: no card has this id; nothing was created.\n"
+                "If you still need a card, %s." % (rid, resend))
+    try:
+        answer = db.owner_answer(db.get(conn, rid))[:ANSWER_CHARS]
+    except Exception:  # a broken row: the refusal does not depend on the answer
+        answer = ""
+    return ("polar: --replaces %s: the card is %s and cannot be replaced%s; nothing was created.\n"
+            "Read the answer shown; if you still need a card, %s." % (
+                rid, row["status"], ", the owner's answer: «%s»" % answer if answer else "", resend))
+
+
+def checks_duplicates(args: argparse.Namespace) -> bool:
+    """Only the cards that a session writes. System senders (prod-op, release-desk, watchdog, agent-bus-wake, …) name
+    no session: they repeat their own titles on purpose and do not read a refusal."""
+    if args.kind not in db.SIMILAR_KINDS or args.new or getattr(args, "canary", False):
+        return False
+    who = (args.requester.split() or [""])[0]
+    if not (db.SESSION_ID_RE.match(who) or TASK_REQUESTER.fullmatch(who)):
+        return False
+    return not args.title.startswith(db.SKIPPED_TITLES)
+
+
+def similar_refusal(rows: List[Dict[str, Any]], requester: str) -> str:
+    me, lines = requester.split()[0], ["polar: nothing was created."]
+    for r in rows[:SIMILAR_SHOWN]:
+        sid = (r.get("requester") or "").split(" ")[0]
+        lines.append("A card with almost the same title exists: %s %s %s %s «%s»" % (
+            r["id"], r["status"], _age(r["created_at"]), r.get("requester_label") or sid[:8], r["title"]))
+        answer = db.owner_answer(r)[:ANSWER_CHARS]
+        if answer:
+            lines.append("  owner: «%s»" % answer)
+        if sid == me and r["status"] in db.REPLACEABLE:
+            lines.append("  It is your card: add --replaces %s if this one corrects it." % r["id"])
+    if len(rows) > SIMILAR_SHOWN:
+        lines.append("(%d more)" % (len(rows) - SIMILAR_SHOWN))
+    lines.append("Same question: use its answer, or wait for it, and send no card. "
+                 "A different question: run the same command with --new.")
+    return "\n".join(lines)
 
 
 def _read_text(args: argparse.Namespace) -> str:
@@ -579,6 +644,23 @@ def resolve_requester(given: str) -> str:
     return ("%s %s" % (sid, find_place())).strip()
 
 
+def _refuse_similar(args: argparse.Namespace) -> bool:
+    """Print the similar cards and return True when the new card must not be created. It fails open: the check is
+    never the reason that a card is not created."""
+    try:
+        if not checks_duplicates(args):
+            return False
+        found = db.find_similar_cards(db.connect(), args.title, args.requester, args.replaces)
+        text = similar_refusal(found, args.requester) if found else ""
+    except Exception as exc:
+        print("polar: warning: the duplicate check failed (%s); the card is created." % type(exc).__name__,
+              file=sys.stderr)
+        return False
+    if text:
+        print(text, file=sys.stderr)
+    return bool(text)
+
+
 def cmd_ask(args: argparse.Namespace) -> int:
     # An «Abrir agente» card keeps only a requester that the caller names: the router run that sends it ends at
     # once, so its own session id would name a session that nobody can wake.
@@ -594,6 +676,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
         return 2
     if not args.force_context:
         err = check_context(args.context)
+        if err:
+            print(err, file=sys.stderr)
+            return 2
+    if args.replaces:
+        err = check_replaces(args.replaces, hasattr(args, "new"))
         if err:
             print(err, file=sys.stderr)
             return 2
@@ -613,6 +700,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
         except ValueError as exc:
             raise ValueError("bad question JSON: " + str(exc)[:100])
         db.validate_questions(questions)  # fail before the database opens
+        if _refuse_similar(args):
+            return 2
         rid = db.create_request(
             db.connect(), "questions", args.title, args.context, args.requester,
             options=questions, expires_hours=hours, requester_label=args.requester_label,
@@ -657,6 +746,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
             expires_hours=args.expires_hours, requester_label=args.requester_label,
             reply_to_ts=args.reply_to, replaces=args.replaces, agent_where=args.where)
     else:
+        if _refuse_similar(args):
+            return 2
         rid = db.create_request(
             conn, "decision", args.title, args.context, args.requester,
             options=[_parse_option(o) for o in args.option], expires_hours=args.expires_hours,

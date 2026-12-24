@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import time
 import threading
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -860,3 +861,106 @@ def withdraw(conn: Any, rid: str) -> bool:
                       result_json=json.dumps({"by": "requester"})):
             return True
     return False
+
+
+# Duplicate check of `polar ask decision|questions`: one question that two sessions (or a session and its successor)
+# send the owner twice. It catches only near-identical titles: a false refusal loses a question, a repeat does not.
+SIMILAR_KINDS = ("decision", "questions")
+SIMILAR_OPEN_STATUSES = ("pending", "shown")                  # no age limit
+SIMILAR_RECENT_STATUSES = ("chosen", "answered", "revise")    # only for SIMILAR_RECENT_HOURS after `decided_at`
+SIMILAR_RECENT_HOURS = 48
+SIMILAR_MIN_WORDS = 3              # significant words needed, unless the titles are identical word for word
+SIMILAR_PREFIX_MAX_WORDS = 3
+# Machine cards with a session as requester whose titles repeat on purpose (server-tasks, session-cost). They are
+# neither checked nor used as a candidate.
+SKIPPED_TITLES = ("Te espera:", "Una sesión pasó US$")
+# Only articles and fillers. A preposition or adverb that changes the question («desde», «hasta», «con», «sin», «antes»,
+# «para», «por», «no», «solo», «ya», «not», «from», «until») is a word.
+STOP_WORDS = frozenset("el la los las un una unos unas de del al a en y o que tu tus su sus mi mis te lo le se "
+                       "the an of to and your".split())
+THOUSANDS_RE = re.compile(r"(?<=\d)[.,](?=\d{3}(?!\d))")
+TOKEN_RE = re.compile(r"\d+(?:[.,:]\d+)+[a-z]*|[a-z0-9]+")
+PREFIX_RE = re.compile(r"^([^:]*):\s+(.*\S.*)$", re.S)
+
+
+def _tokens(text: str) -> List[str]:
+    """The words in order: lowercase, no accents, no punctuation. A number with separators is one token («3,700» is
+    «3700»)."""
+    flat = "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+    return TOKEN_RE.findall(THOUSANDS_RE.sub("", flat))
+
+
+def _split_prefix(title: str):
+    """(prefix words, the rest) for a leading «X:» of at most SIMILAR_PREFIX_MAX_WORDS words, else ([], title)."""
+    m = PREFIX_RE.match(title)
+    if m and len(m.group(1).split()) <= SIMILAR_PREFIX_MAX_WORDS:
+        return _tokens(m.group(1)), m.group(2)
+    return [], title
+
+
+def similar_titles(one: str, two: str) -> bool:
+    """True when two titles ask the same: identical word for word, or the same set of at least SIMILAR_MIN_WORDS
+    significant words with the same numbers in the same order. A prefix that both titles have is dropped; one that only
+    one title has is dropped only when it is the owner's name. Two different prefixes never match."""
+    full = [_tokens(one), _tokens(two)]
+    if full[0] and full[0] == full[1]:
+        return True
+    (p1, r1), (p2, r2) = _split_prefix(one), _split_prefix(two)
+    if p1 and p2 and p1 != p2:
+        return False
+    if p1 != p2:  # one side only
+        # Sessions start a title with the owner's name or leave it out. Unset: no one-sided prefix is dropped.
+        owner = _tokens(os.environ.get("POLAR_OWNER_FIRST_NAME") or "")
+        r1 = r1 if owner and p1 == owner else one
+        r2 = r2 if owner and p2 == owner else two
+    words = [set(_tokens(r)) - STOP_WORDS for r in (r1, r2)]
+    numbers = [[t for t in f if any(c.isdigit() for c in t)] for f in full]
+    return words[0] == words[1] and len(words[0]) >= SIMILAR_MIN_WORDS and numbers[0] == numbers[1]
+
+
+def find_similar_cards(conn: Any, title: str, requester: str = "", replaces: Optional[str] = None,
+                       now: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Decision and questions cards, of any requester, with almost the title of a new card: still open, or decided in
+    the last SIMILAR_RECENT_HOURS. Newest first. The card that `replaces` names is left out, and then so are the other
+    cards of the same session: it corrects its own question, but another session's still counts."""
+    if title.startswith(SKIPPED_TITLES):
+        return []
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    cutoff = (datetime.strptime(now or now_iso(), fmt) - timedelta(hours=SIMILAR_RECENT_HOURS)).strftime(fmt)
+    rows = conn.execute(
+        "SELECT * FROM requests WHERE silent=0 AND id<>? AND kind IN (%s)"
+        " AND (status IN (%s) OR (status IN (%s) AND decided_at>=?))"
+        " ORDER BY created_at DESC, rowid DESC" % tuple(
+            ",".join("?" * len(x)) for x in (SIMILAR_KINDS, SIMILAR_OPEN_STATUSES, SIMILAR_RECENT_STATUSES)),
+        (replaces or "", *SIMILAR_KINDS, *SIMILAR_OPEN_STATUSES, *SIMILAR_RECENT_STATUSES, cutoff)).fetchall()
+    me, out = _first_word(requester), []
+    for r in rows:
+        if replaces and _first_word(r["requester"]) == me:
+            continue
+        try:  # a broken row is left out by itself: the others are still compared
+            if not r["title"].startswith(SKIPPED_TITLES) and similar_titles(title, r["title"]):
+                out.append(_row(r))
+        except Exception:
+            continue
+    return out
+
+
+def owner_answer(req: Dict[str, Any]) -> str:
+    """What the owner chose or wrote on a card, as plain text; empty when there is nothing."""
+    res = req.get("result") or {}
+    parts = []
+    if res.get("option"):
+        labels = {o.get("key"): o.get("label") for o in req.get("options") or []}
+        parts.append(str(labels.get(res["option"]) or res["option"]))
+    for q in req.get("options") or []:
+        a = (res.get("answers") or {}).get(q.get("key"))
+        if a:
+            labels = {o.get("key"): o.get("label") for o in q.get("options") or []}
+            parts.append("%s %s" % (q.get("text"), labels.get(a.get("option")) or a.get("text") or a.get("option")))
+    for key in ("instructions", "note", "respond_note"):
+        if res.get(key):
+            parts.append(str(res[key]))
+    parts += [str(n.get("text") or "") for n in res.get("owner_notes") or []]
+    if req.get("status") == "sent" and req.get("final_text"):
+        parts.append(req["final_text"])
+    return " ".join("; ".join(p for p in parts if p).split())

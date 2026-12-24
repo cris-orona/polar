@@ -28,6 +28,7 @@ bin/polar ask reply --channel C… [--thread TS] (--text T | --text-file F) --ti
 bin/polar ask decision --title T --context T --option go:Go --option wait:Esperar --requester R
 bin/polar ask decision ... --canary   # test card for a health check: no DM
 bin/polar ask … --replaces <id>   # the new card replaces your earlier card <id>
+bin/polar ask decision|questions … --new   # send it although a similar card exists
 bin/polar discard <id>            # withdraw your own card (shown, pending or revise)
 bin/polar status <id>
 bin/polar list [--status pending|open|all] [--since ISO]
@@ -35,6 +36,25 @@ bin/polar expire
 bin/polar doctor
 bin/polar serve
 ```
+
+### Duplicate check
+
+`polar ask decision` and `polar ask questions` from a session first look for a card of any session with almost the
+same title: pending or shown, or chosen, answered or sent back («Pedir cambios») in the last 48 hours. Two titles match
+when they are identical word for word (case, accents and punctuation do not count), or when they have the same set of
+at least 3 significant words and the same numbers in the same order. Only articles and fillers are not significant;
+words such as desde, hasta, con, sin, para, por, no or ya count. A leading «X:» of at most 3 words is dropped when both
+titles have it, or when only one has it and it is the owner's first name (`POLAR_OWNER_FIRST_NAME`; not set: it is
+kept); two different prefixes never match. Links are not compared. The numbers and lists are constants in
+`polar/db.py`. On a match the command exits 2, creates nothing and prints up to 3 cards with the owner's answer. Then:
+use that answer (or wait for it) and send no card, or run the same command with `--new` for a different question. When
+the card is your own and still open, `--replaces <id>` also works. A broken card is left out of the comparison; when
+the check itself fails, one warning goes to stderr and the card is created. Not checked: reply, email, report and agent
+cards, canary cards, «Te espera:» and «Una sesión pasó US$…» cards, and system requesters (names with no session id,
+such as a watchdog).
+
+`--replaces <id>` works on a card in pending, shown, revise or noted. For any other status, or an unknown id, the
+command exits 2, prints the status, the owner's answer and the next step, and creates nothing.
 
 ### Report evidence and the corrections digest
 

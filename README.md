@@ -183,6 +183,7 @@ Edit the plist first (label, owner id, URLs).
 | --- | --- | --- |
 | `POLAR_OWNER_ID` | placeholder | Slack user id. Only this user's clicks and DMs count. Set it. |
 | `POLAR_OWNER_DM` | placeholder | The owner's DM channel with the bot. |
+| `POLAR_OWNER_FIRST_NAME` | none | Your first name. The duplicate card check then treats a title that starts with «Name:» like the same title without it. |
 | `POLAR_SLACK_URL` | `https://example.slack.com` | Workspace URL, used to build message permalinks. |
 | `POLAR_DATA_DIR` | `<repo>/data` | SQLite file, web token, downloaded files, Gmail files. |
 | `POLAR_TOKEN_DIR` | `~/.config/polar` | Folder for token files. |
