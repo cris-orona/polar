@@ -50,4 +50,6 @@ def test_report_posts_in_thread(polar, bot, conn):
 def test_instruction_texts_carry_the_rule():
     assert "polar ask reply` is only for a message to ANOTHER person" in tasks.BRIEF
     assert "polar report --card --thread {thread} --channel {channel}" in tasks.BRIEF
+    # `polar ask decision` and `ask questions` have no --channel: a brief that shows it makes the first card fail
+    assert "ask ... --requester" in tasks.BRIEF
     assert "ANOTHER person" in tasks.RESUME_PROMPT
