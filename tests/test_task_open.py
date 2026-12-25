@@ -179,18 +179,52 @@ def test_holder_in_upper_case_is_the_caller(bus, run):
 def test_environment_does_not_loosen_the_gate(bus, run, monkeypatch):
     monkeypatch.setenv("POLAR_LEADER_LANE", "other-lane")
     monkeypatch.setenv("POLAR_LEADER_OPEN_MAX", "99")
-    for _ in range(5):
+    for _ in range(8):
         assert run()[0] == 0
-    assert run()[0] == 2 and len(rows()) == 5
+    assert run()[0] == 2 and len(rows()) == 8
     assert all(argv[1:] == ["lane", "who", "leader", "--json"] for argv, _ in bus.calls)
 
 
 def test_open_limit_counts_queued_and_running(bus, run):
-    seed(3, "queued")
+    seed(5, "queued", where_hint="server")
     seed(2, "running")
+    assert run()[0] == 0  # the eighth
     rc, _, err = run()
-    assert rc == 2 and "en cola o corriendo: 5 de 5" in err and "dile al dueño antes de abrir más" in err
-    assert len(rows()) == 5
+    assert rc == 2 and "corriendo en %s: 8 de 8" % tasks.SERVER_LABEL in err and "dile al dueño antes de abrir más" in err
+    assert len(rows()) == 8
+
+
+def test_each_machine_has_its_own_limit(bus, run):
+    seed(4, "queued", where_hint="laptop")
+    seed(4, "running", host="laptop", where_hint="server")  # the laptop took it: it holds no place of the server
+    rc, _, err = run("--where", "laptop")
+    assert rc == 2 and "corriendo en la laptop: 8 de 8" in err
+    assert run("--where", "server")[0] == 0
+
+
+def test_full_server_does_not_block_the_laptop(bus, run):
+    seed(8, "running", where_hint="laptop")  # the server took them after the grace: they count on the server
+    assert run("--where", "server")[0] == 2
+    assert run("--where", "laptop")[0] == 0
+
+
+@pytest.mark.parametrize("busy,starts", [(7, True), (8, False)])
+def test_server_takes_a_laptop_task_only_within_its_own_limit(bus, monkeypatch, busy, starts):
+    monkeypatch.setenv("POLAR_LAPTOP_GRACE", "-1")
+    seed(busy, "running")
+    seed(1, "queued", msg_ts="leader:lap", where_hint="laptop")
+    seed(1, "queued", msg_ts="web:other", where_hint="server")
+    tk = Tasks(db.connect(), None, "")
+    began, said = [], []
+    monkeypatch.setattr(tk, "live_sessions", lambda: [])
+    monkeypatch.setattr(tk, "free_gb", lambda: None)
+    monkeypatch.setattr(tk, "launch", lambda t: began.append(t["msg_ts"]))
+    monkeypatch.setattr(tk, "status_line", lambda tid, text: said.append(text))
+    tk.launch_queued()
+    # at the limit the laptop task waits, says so once, and does not hold back the next task
+    assert began == ["leader:lap-queued-0-0" if starts else "web:other-queued-0-0"]
+    tk.launch_queued()
+    assert len(said) == (0 if starts else 1)
 
 
 @pytest.mark.parametrize("status", ["parked", "done", "failed"])
@@ -205,17 +239,17 @@ def test_no_daily_limit(bus, run):
 
 
 def test_other_tasks_do_not_count(bus, run):
-    seed(5, "queued", msg_ts="web:x")
+    seed(8, "queued", msg_ts="web:x", where_hint="server")
     seed(20, "done", msg_ts="web:x")
     Tasks(db.connect(), None, "").create_handoff("h", "paso", SID + " x")
     assert run()[0] == 0
 
 
 def test_refusal_by_a_limit_leaves_no_transaction(bus):
-    seed(5, "queued")
+    seed(8, "queued", where_hint="server")
     conn = db.connect()
     tk = Tasks(conn, None, "")
-    with pytest.raises(ValueError, match="5 de 5"):
+    with pytest.raises(ValueError, match="8 de 8"):
         tk.create_leader_task("t", "x", SID)
     assert not conn._conn.in_transaction
     conn.execute("UPDATE tasks SET status='done'")

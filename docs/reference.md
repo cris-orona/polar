@@ -319,8 +319,10 @@ Sessions call it with `ssh <server> <polar>/bin/polar …`.
   `--requester` of another session. With no answer from the bus it refuses (exit 2). The check stops a session that
   calls it by mistake. It is no lock: the leader's own subagents pass it, and so does a process that sets
   `POLAR_SESSION_ID` or `AGENT_BUS_BIN` by hand.
-- Limit (exit 2): 5 such tasks queued or running (a parked task that runs again is not counted). It is a constant in
-  `polar/tasks.py`, not an environment value.
+- Limit (exit 2): 8 such tasks queued or running for each machine. A queued task counts where it goes, a running one
+  where it runs (a parked task that runs again is not counted). It is a constant in `polar/tasks.py`, not an
+  environment value. A laptop task that the laptop did not take starts on the server only when the server has a free
+  place of its 8.
 - With `--where laptop` the laptop claims first, the server after the grace.
 - The task row has `msg_ts` `leader:<12 hex>`. The first line of the task tells its session how to send the result to
   the leader. When the start fails on the server, Polar tells the leader (not when the laptop claims the task and fails

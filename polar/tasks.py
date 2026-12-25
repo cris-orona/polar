@@ -364,7 +364,7 @@ HANDOFF_APPROVAL_DAYS = 7  # an approval card older than this does not open a wr
 LEADER_MARK = "leader:"  # msg_ts of a `polar task-open` task: a claim overwrites `requester`, nothing changes msg_ts
 LEADER_LANE = "leader"  # the bus lane of the leader session. Not from the environment: the caller sets its own
 LEADER_LANE_TIMEOUT = 5  # seconds for `agent-bus lane who`
-LEADER_OPEN_MAX = 5  # tasks of the leader that wait or run at once
+LEADER_OPEN_MAX = 8  # tasks of the leader that wait or run at once on ONE machine: 8 on the server, 8 on the laptop
 
 
 class Tasks:
@@ -841,11 +841,21 @@ class Tasks:
                          "handoff; para trabajo de una iniciativa agrega un punto con agent-bus initiative item "
                          "add. (%s)" % (LEADER_LANE, cause))
 
+    def leader_open(self, machine: str) -> int:
+        """How many tasks of the leader wait or run on `machine` (server or laptop). A running task counts where it
+        runs (`host`), a queued one where it goes (`where_hint`): the two can differ after an overflow or a grace.
+        «parked» stays for ever and uses no slot."""
+        return self.conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE kind='task' AND msg_ts LIKE ? AND"
+            " CASE status WHEN 'running' THEN CASE host WHEN 'laptop' THEN 'laptop' ELSE 'server' END"
+            " WHEN 'queued' THEN CASE where_hint WHEN 'server' THEN 'server' ELSE 'laptop' END END = ?",
+            (LEADER_MARK + "%", machine)).fetchone()["n"]
+
     def create_leader_task(self, title: str, text: str, caller: str, requester: str = "", where: str = "server",
                            tier: Optional[str] = None, area: Optional[str] = None) -> Optional[str]:
         """A normal queued task (no triage, no notice when it is created) that the leader session opens for the
         owner. `caller` is the session that runs the command, as the CLI found it (never the --requester text):
-        only the holder of the bus lane may open one, within one limit: tasks that wait or run. `where` is as in triage_set:
+        only the holder of the bus lane may open one, within a limit for each machine (leader_open). `where` is as in triage_set:
         server, or laptop (the laptop claims it first, the server takes it after the grace).
         Raises ValueError with the reason."""
         caller = (caller or "").strip().lower()
@@ -865,15 +875,13 @@ class Tasks:
                 "líder esté estacionado o cerrado); otro código = dilo en tu informe. Luego termina con tu polar "
                 "report de siempre.]\n\n%s"
                 % (sid[:8], sid, mark, " --place " + shlex.quote(back) if back else "", text.strip()))
-        mine = "SELECT COUNT(*) AS n FROM tasks WHERE kind='task' AND msg_ts LIKE ?"
         self.conn.execute("BEGIN IMMEDIATE")  # two calls at once must not both pass the limit
         try:
-            # «parked» stays for ever and uses no slot: only a task that waits or runs counts as open.
-            opened = self.conn.execute(mine + " AND status IN ('queued','running')",
-                                       (LEADER_MARK + "%",)).fetchone()["n"]
+            opened = self.leader_open(where)
             if opened >= LEADER_OPEN_MAX:
-                raise ValueError("límite de tareas del líder en cola o corriendo: %d de %d; dile al dueño antes "
-                                 "de abrir más." % (opened, LEADER_OPEN_MAX))
+                raise ValueError("límite de tareas del líder en cola o corriendo en %s: %d de %d; dile al dueño "
+                                 "antes de abrir más." % ("la laptop" if where == "laptop" else SERVER_LABEL,
+                                                          opened, LEADER_OPEN_MAX))
             tid = self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", LEADER_MARK + mark,
                                where_hint=where, requester=" ".join([sid] + parts[1:]),  # the id as the bus has it
                                area=area or self.area_of_session(sid), tier=tier)
@@ -1826,6 +1834,14 @@ class Tasks:
                 continue  # a handoff: only the laptop takes it
             if t.get("where_hint") != "server" and now - _epoch(t["updated_at"]) < self.laptop_grace():
                 continue  # the laptop may claim it first
+            if (t.get("where_hint") != "server" and str(t.get("msg_ts") or "").startswith(LEADER_MARK)
+                    and self.leader_open("server") >= LEADER_OPEN_MAX):
+                # A laptop task that the laptop did not take: here it would use a slot of the server. It waits.
+                if not t["queue_notified"]:
+                    self.update(t["id"], queue_notified=1)
+                    self.status_line(t["id"], "⏳ En cola: la laptop no la tomó y %s ya tiene %d tareas del "
+                                              "líder." % (SERVER_LABEL, LEADER_OPEN_MAX))
+                continue
             free = self.free_gb()
             if used is None:
                 used = self.slots_used(live)
