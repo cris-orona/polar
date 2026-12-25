@@ -40,7 +40,7 @@ def bus(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_BUS_BIN", BUS)
     monkeypatch.setenv("POLAR_SESSION_ID", SID)  # the session that runs the command
     monkeypatch.setattr(cli, "_process_session_id", lambda: "")  # not the session that runs these tests
-    for name in ("POLAR_LEADER_LANE", "POLAR_LEADER_OPEN_MAX", "POLAR_LEADER_DAY_MAX"):
+    for name in ("POLAR_LEADER_LANE", "POLAR_LEADER_OPEN_MAX"):
         monkeypatch.delenv(name, raising=False)
     fake = Bus()
     monkeypatch.setattr(tasks, "default_sh", fake)
@@ -179,15 +179,10 @@ def test_holder_in_upper_case_is_the_caller(bus, run):
 def test_environment_does_not_loosen_the_gate(bus, run, monkeypatch):
     monkeypatch.setenv("POLAR_LEADER_LANE", "other-lane")
     monkeypatch.setenv("POLAR_LEADER_OPEN_MAX", "99")
-    monkeypatch.setenv("POLAR_LEADER_DAY_MAX", "99")
     for _ in range(5):
         assert run()[0] == 0
     assert run()[0] == 2 and len(rows()) == 5
     assert all(argv[1:] == ["lane", "who", "leader", "--json"] for argv, _ in bus.calls)
-    seed(15, "done")
-    db.connect().execute("UPDATE tasks SET status='done'")
-    rc, _, err = run()
-    assert rc == 2 and "20 de 20" in err
 
 
 def test_open_limit_counts_queued_and_running(bus, run):
@@ -204,15 +199,9 @@ def test_open_limit_ignores_tasks_that_hold_no_slot(bus, run, status):
     assert run()[0] == 0
 
 
-def test_day_limit(bus, run):
+def test_no_daily_limit(bus, run):
     seed(20, "done")
-    rc, _, err = run()
-    assert rc == 2 and "en 24 h: 20 de 20" in err and len(rows()) == 20
-
-
-def test_day_limit_forgets_after_24_hours(bus, run):
-    seed(20, "done", hours=25)
-    assert run()[0] == 0
+    assert run()[0] == 0 and len(rows()) == 21
 
 
 def test_other_tasks_do_not_count(bus, run):

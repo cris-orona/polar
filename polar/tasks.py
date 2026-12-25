@@ -365,7 +365,6 @@ LEADER_MARK = "leader:"  # msg_ts of a `polar task-open` task: a claim overwrite
 LEADER_LANE = "leader"  # the bus lane of the leader session. Not from the environment: the caller sets its own
 LEADER_LANE_TIMEOUT = 5  # seconds for `agent-bus lane who`
 LEADER_OPEN_MAX = 5  # tasks of the leader that wait or run at once
-LEADER_DAY_MAX = 20  # tasks of the leader in 24 hours
 
 
 class Tasks:
@@ -846,9 +845,9 @@ class Tasks:
                            tier: Optional[str] = None, area: Optional[str] = None) -> Optional[str]:
         """A normal queued task (no triage, no notice when it is created) that the leader session opens for the
         owner. `caller` is the session that runs the command, as the CLI found it (never the --requester text):
-        only the holder of the bus lane may open one, within two limits: tasks that wait or run, and tasks of the
-        last 24 hours. `where` is as in triage_set: server, or laptop (the laptop claims it first, the server takes
-        it after the grace). Raises ValueError with the reason."""
+        only the holder of the bus lane may open one, within one limit: tasks that wait or run. `where` is as in triage_set:
+        server, or laptop (the laptop claims it first, the server takes it after the grace).
+        Raises ValueError with the reason."""
         caller = (caller or "").strip().lower()
         sid = caller if HANDOFF_SID.fullmatch(caller) else ""
         parts = (requester or "").split()
@@ -866,9 +865,8 @@ class Tasks:
                 "líder esté estacionado o cerrado); otro código = dilo en tu informe. Luego termina con tu polar "
                 "report de siempre.]\n\n%s"
                 % (sid[:8], sid, mark, " --place " + shlex.quote(back) if back else "", text.strip()))
-        since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
         mine = "SELECT COUNT(*) AS n FROM tasks WHERE kind='task' AND msg_ts LIKE ?"
-        self.conn.execute("BEGIN IMMEDIATE")  # two calls at once must not both pass a limit
+        self.conn.execute("BEGIN IMMEDIATE")  # two calls at once must not both pass the limit
         try:
             # «parked» stays for ever and uses no slot: only a task that waits or runs counts as open.
             opened = self.conn.execute(mine + " AND status IN ('queued','running')",
@@ -876,10 +874,6 @@ class Tasks:
             if opened >= LEADER_OPEN_MAX:
                 raise ValueError("límite de tareas del líder en cola o corriendo: %d de %d; dile al dueño antes "
                                  "de abrir más." % (opened, LEADER_OPEN_MAX))
-            today = self.conn.execute(mine + " AND created_at>?", (LEADER_MARK + "%", since)).fetchone()["n"]
-            if today >= LEADER_DAY_MAX:
-                raise ValueError("límite de tareas del líder en 24 h: %d de %d; dile al dueño antes de abrir "
-                                 "más." % (today, LEADER_DAY_MAX))
             tid = self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", LEADER_MARK + mark,
                                where_hint=where, requester=" ".join([sid] + parts[1:]),  # the id as the bus has it
                                area=area or self.area_of_session(sid), tier=tier)
