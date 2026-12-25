@@ -270,11 +270,38 @@ Polar only does not see DMs.
   Slack change. A laptop task is `done` only when the bus ended it more than 10 min ago. Slack gets an in-place edit
   of the status message only (never a new post), at most 10 edits in one run. A bus failure changes nothing; `reap`
   asks the bus before it decides `parked` or `done`. `polar follow-bus [--dry-run]` runs one pass by hand.
-- Placement: the laptop is first, the server is the fallback. A queued task waits `POLAR_LAPTOP_GRACE`
-  seconds (120) for the laptop to claim it. The laptop lists the queue with `polar queue --json` (id, text,
-  title, thread_ts, created_at, where_hint, overflow, area, cwd) and takes one with `polar claim <id> --host laptop --tab <label> --session <sid>
-  [--pane <pane>]`. The claim is atomic (queued to running, column `host` = `laptop`); it exits 1 when the task
-  is not queued any more (the server took it). The server tick then posts «▶️ Abrí "<title>" en la laptop (pestaña <n>).».
+- Placement: a task with a machine named (`--where`) goes there. With none, Polar chooses once, when the task enters
+  the queue (after triage, not before). It takes the first of these:
+  1. The server, when the text names something that only the server has: `prod-op`, `~/polar` (not the command
+     `~/polar/bin/polar`), `~/release-desk`, the release desk to run or look at, or a word of `POLAR_PLACE_TIED`.
+  2. The server too, when the work is about what lives there (a mention of Polar, agent-bus, the web app name
+     `POLAR_APP_NAME`, `POLAR_SERVER_NAME` or a word of `POLAR_PLACE_PREFERS`), but then a full server may pass it to
+     the laptop. Where a task came from («pon la respuesta en Polar») does not count.
+  3. `POLAR_DEFAULT_WHERE` (`server` or `laptop`), when you set it.
+  4. The laptop when `agent-bus laptop-room --json` says that it has room, else the server. An error, a bad answer or
+     3 s with no answer is «no room»; one tick of the daemon looks once. The router must leave `--where` out to get
+     this choice. Several tasks in one minute: the automatic tasks that wait for the laptop and the tasks that it claimed
+     after the measure count against its free places (`polar_limit` less `polar_tasks` of the room); the rest go to the
+     server. A named laptop task and a handoff do not follow the room rules.
+- `POLAR_PLACE_TIED` and `POLAR_PLACE_PREFERS` are one regular expression each (`word-a|word-b`), read with no case.
+- The row keeps the choice: `place_by` (`given`, `default`, `auto`, `tied`, `overflow` = the laptop took it because the
+  server was full, `grace` = the laptop did not take it or gave it back), `place_why` (short Spanish for the owner),
+  `placed_at` and `auto_placed` (1 when Polar chose; it stays 1 when the task moves). `asked_by` keeps the requester
+  while the laptop holds the task.
+- A laptop task waits `POLAR_LAPTOP_GRACE` seconds (120; at most 60 for an automatic one, from the choice) for the
+  laptop to claim it. Then the server may start it too, and the laptop may still claim it until one of them does. The
+  laptop lists the queue with `polar queue --json` (id, text, title, thread_ts, created_at, where_hint, overflow,
+  auto_placed, place_by, place_why, requester, area, cwd) and takes one with
+  `polar claim <id> --host laptop --tab <label> --session <sid> [--pane <pane>]`. The claim is atomic (queued to
+  running, column `host` = `laptop`); it exits 1 when the task is not queued any more (the server took it) or when only
+  the server may run it. `polar unclaim <id> --session <sid> --why <text>` gives it back when the laptop could not open
+  it: only for the session of the claim and while it runs. It goes to the server with no grace (a handoff waits for the
+  laptop again) and gets its first requester back. Polar does the same by itself (`take_back`, at most once a minute)
+  for a claim older than 10 min whose session the bus never saw, when the laptop has sent no beat for 10 min. Two looks
+  at least 5 min apart must say so, with none between them that says otherwise (a restart of the daemon starts the count
+  again): after an outage of the server the registration of a session that works may still be on its way. With the
+  laptop there, or on a bus error, it does nothing. The server tick then posts «▶️ Abrí "<title>" en la laptop
+  (pestaña <n>).».
   `polar task-done <id>` (the laptop tab closed) sets `done` and edits the task's status message to «✅ Terminó». Polar does not reap, launch
   or tmux-steer a `host=laptop` task. A thread reply (or a card reply) for it appears in `polar steers` with
   requester `<session> <pane>`, and the laptop types it into the pane.
@@ -283,7 +310,8 @@ Polar only does not see DMs.
   when fewer than `POLAR_TASK_MAX` (code default 4, service file 14) `task-*` tmux sessions hold a slot and free memory
   (vm_stat free + inactive + speculative) is at least `POLAR_TASK_MIN_FREE_GB` (2.5). Else it posts
   «⏳ En cola: n antes» and marks the task `overflow`: the laptop may then claim it even when `where_hint` is
-  `server` (overflow to the laptop when the server is full). A finished tmux session becomes `done` (the status message turns to «✅ Terminó: <report>», or «sin informe todavía» until a report comes); a session that parked
+  `server` (overflow to the laptop when the server is full), but not a task with `--where server` or one that needs
+  the server. A finished tmux session becomes `done` (the status message turns to «✅ Terminó: <report>», or «sin informe todavía» until a report comes); a session that parked
   (marker file in `~/.local/state/agent-bus/parked/`) becomes `parked`.
 - Polar pre-accepts the Claude Code folder trust for the area folder (`~/work` or `~/personal`) in `~/.claude.json`. It does so only for a folder inside `POLAR_TRUST_ROOTS` (comma list of folder names in `~`, default `work,personal`), never inside `POLAR_TRUST_DENY` (default `oss`), `~` or `/`; the keys are the folder, its Git root and the main checkout root. It never uses
   `--dangerously-skip-permissions`: the session asks for permissions in its tmux pane. Attach from the laptop.
@@ -291,9 +319,10 @@ Polar only does not see DMs.
 - Env: `POLAR_LAPTOP_GRACE`, `POLAR_TASK_MAX`, `POLAR_TASK_MIN_FREE_GB`, `POLAR_WORK_DIR`, `POLAR_PERSONAL_DIR`, `POLAR_CLAUDE_BIN`, `POLAR_CLAUDE_ARGS`, `POLAR_TMUX_BIN`.
 
 ```sh
-bin/polar tasks [--json] [--status running]   # id, title, status, tmux, session_id, thread_ts, created_at, activity_at
-bin/polar queue --json                        # queued tasks for the laptop (id, text, title, thread_ts, created_at)
+bin/polar tasks [--json] [--status running]   # id, title, status, tmux, session_id, thread_ts, created_at, activity_at, place_by, place_why
+bin/polar queue --json                        # queued tasks for the laptop (fields above)
 bin/polar claim <id> --host laptop --tab <label> --session <sid> [--pane <p>]  # exit 1 when not queued
+bin/polar unclaim <id> --session <sid> --why "…"  # the laptop gives it back; exit 1 when that session does not hold it
 bin/polar task-done <id>                      # the laptop tab closed
 bin/polar task-open --title T --text-file F [--where server|laptop] [--tier routine|build] [--area work|personal]
                                               # the leader session opens a task (see below)
@@ -323,7 +352,9 @@ Sessions call it with `ssh <server> <polar>/bin/polar …`.
   where it runs (a parked task that runs again is not counted, nor one whose result the bus has, `delivered_at`,
   though its session is open). It is a constant in `polar/tasks.py`, not an environment value. A laptop task that the laptop did not take starts on the server only when the server has a free
   place of its 8.
-- With `--where laptop` the laptop claims first, the server after the grace.
+- With `--where laptop` the laptop claims first, the server after the grace. With no `--where` Polar chooses (see
+  Placement above); with no machine free it refuses (exit 2). It prints `id`, `where`, `status`, `place_by` and
+  `place_why`.
 - The task row has `msg_ts` `leader:<12 hex>`. The first line of the task tells its session how to send the result to
   the leader. When the start fails on the server, Polar tells the leader (not when the laptop claims the task and fails
   to start it).

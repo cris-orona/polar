@@ -208,7 +208,8 @@ Edit the plist first (label, owner id, URLs).
 | `POLAR_SERVER_NAME` | empty | Name of the always-on host. Owner texts say «en <name>» (else «en el servidor») and new tasks store it as host (else `server`). |
 | `POLAR_COORD_TICK_LABEL` | `coord-tick` | launchd label that the coord-tick watchdog text tells the owner to kick. |
 | `POLAR_ALARM_BIN` | empty | Command for loud failures (a path, may include fixed arguments), for example `harness-alarm` from agent-harness. Polar runs `<bin> --key K --title T --text X`, detached, when a tick keeps failing (3 in 5 minutes), an approved send fails, a send is found interrupted at start, or the web API returns 500. It also runs it when the coord-tick heartbeat stops (with `--repeat-min 360`: keep that key quiet for so many minutes) and when it beats again (with `--clear`: send the notice only if the key rang). Unset or missing binary: Polar only writes the alarm to the log. |
-| `POLAR_DEFAULT_WHERE` | `server` | `laptop` makes the laptop the default task host. |
+| `POLAR_DEFAULT_WHERE` | empty | `server` or `laptop`: the host of a task that names none. Empty: Polar chooses (the laptop when the bus says it has room, else the server). |
+| `POLAR_PLACE_TIED`, `POLAR_PLACE_PREFERS` | empty | Your words (a regular expression) that keep a task on the server, or make it the better host. |
 | `AGENT_TASK_MODEL` | `opus` | Model flag for task sessions. Empty means no flag. The bus (`agent-bus start-flag`, `resume-flag`) applies it. |
 
 Text limits: a reply or email draft holds up to 11000 characters (`db.MAX_REPLY_CHARS`). What the owner types to an

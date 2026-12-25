@@ -21,11 +21,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from polar import alarm, blocks, db, files
+from polar import alarm, blocks, db, files, place
 
 log = logging.getLogger("polar")
 
-# Where a new session runs when the router does not say: the always-on server (POLAR_DEFAULT_WHERE=laptop: your laptop).
 # Name of the always-on host. It shows in owner texts («en <name>») and is stored as the task host.
 # Unset: «el servidor» in texts and `server` as host (POLAR_SERVER_NAME).
 SERVER_NAME = (os.environ.get("POLAR_SERVER_NAME") or "").strip()
@@ -39,6 +38,11 @@ COORD_TICK_LABEL = os.environ.get("POLAR_COORD_TICK_LABEL") or "coord-tick"
 # Keep the same list in any other tool that pre-accepts folder trust.
 TRUST_ROOTS = tuple(x.strip() for x in (os.environ.get("POLAR_TRUST_ROOTS") or "work,personal").split(",") if x.strip())
 TRUST_DENY = tuple(x.strip() for x in (os.environ.get("POLAR_TRUST_DENY") or "oss").split(",") if x.strip())
+# `where_hint` of a row that has no machine yet. Tasks.pick_place chooses it when the task enters the queue.
+DEFAULT_WHERE = "server"
+# The machine of a task that names none (POLAR_DEFAULT_WHERE=server or laptop). Unset: Polar chooses.
+SET_WHERE = (os.environ.get("POLAR_DEFAULT_WHERE") or "").strip().lower()
+AUTO_GRACE = 60  # seconds the laptop has to claim a task that Polar placed there by itself
 
 
 def in_trust_roots(path: Path, home: Path) -> bool:
@@ -84,7 +88,6 @@ def trust_keys(path: Path, home: Path) -> List[str]:
 # the home of the machine.
 AREAS = {"work": ("POLAR_WORK_DIR", "work"), "personal": ("POLAR_PERSONAL_DIR", "personal")}
 DEFAULT_AREA = "work"
-DEFAULT_WHERE = "laptop" if os.environ.get("POLAR_DEFAULT_WHERE") == "laptop" else "server"
 TITLE_MAX = 60
 MIN_ITEMS = 3
 MAX_ITEMS = 40
@@ -170,6 +173,8 @@ def reads_own_cards(req: Optional[Dict[str, Any]]) -> bool:
 OWNER_DM = os.environ.get("POLAR_OWNER_DM") or "D0000000000"  # the owner's DM channel with the bot
 LEADER_RESULT_ROWS = 1000   # how many of the newest bus messages leader_results reads
 FOLLOW_BUS_EVERY = 60        # seconds between two runs of follow_bus (one bus call each)
+TAKE_BACK_AFTER = 600        # a claim this old, with a laptop away for this long, whose session never began
+TAKE_BACK_CONFIRM = 300      # it is taken back when a look this many seconds after the first says the same
 FOLLOW_BUS_EDITS_MAX = 10    # Slack edits that one follow_bus run may make; the rest waits for the next run
 FOLLOW_BUS_DAYS = 30         # how far back the bus sessions call looks
 CLOSE_GRACE = 120            # a bus close counts only after 2 min (a handoff successor may not exist yet)
@@ -363,6 +368,9 @@ HANDOFF_SID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 HANDOFF_STEP_KEY = re.compile(r"next([1-3]?)")  # --approved <report>:next or :next2, a follow-up the owner started
 HANDOFF_APPROVAL_DAYS = 7  # an approval card older than this does not open a write step of a handoff
 LEADER_MARK = "leader:"  # msg_ts of a `polar task-open` task: a claim overwrites `requester`, nothing changes msg_ts
+HERE_BETTER = "En %s: ahí viven estas herramientas" % SERVER_LABEL
+LAPTOP_FULL = "En %s: laptop con sus lugares ocupados" % SERVER_LABEL
+BOTH_FULL = "Espera lugar: la laptop no la tomó y %s está lleno" % SERVER_LABEL
 LEADER_LANE = "leader"  # the bus lane of the leader session. Not from the environment: the caller sets its own
 LEADER_LANE_TIMEOUT = 5  # seconds for `agent-bus lane who`
 LEADER_OPEN_MAX = 8  # tasks of the leader that wait or run at once on ONE machine: 8 on the server, 8 on the laptop
@@ -380,6 +388,9 @@ class Tasks:
         self.fetch = fetch  # None: files.download (Slack, bot token then user token)
         self.sleep = sleep
         self._coord_checked = time.time()  # first look after COORD_CHECK_EVERY: coord-tick beats again after a reboot
+        self._back_at: Optional[float] = None  # monotonic time of the last take_back run
+        self._lost: Dict[Tuple[str, str], float] = {}  # (task id, session) -> monotonic time first seen lost
+        self._looks: Optional[Dict[str, Any]] = None  # the look at the laptop of this tick (None: no tick runs)
         self._results_at: Optional[float] = None  # monotonic time of the last leader_results run
         self._follow_at: Optional[float] = None  # monotonic time of the last follow_bus run; None: not run yet
         self._coord_alert_at: Optional[float] = None  # when the last alarm went; None: no alarm open
@@ -418,8 +429,9 @@ class Tasks:
     def tmux_bin(self) -> str:
         return os.environ.get("POLAR_TMUX_BIN") or _find("tmux", ("/opt/homebrew/bin",)) or "tmux"
 
-    def laptop_grace(self) -> float:
-        return env_float("POLAR_LAPTOP_GRACE", 120)
+    def laptop_grace(self, auto: Any = False) -> float:
+        grace = env_float("POLAR_LAPTOP_GRACE", 120)
+        return min(grace, AUTO_GRACE) if auto else grace
 
     def status_answer_on(self) -> bool:
         return os.environ.get("POLAR_STATUS_ANSWER", "on").strip().lower() != "off"
@@ -565,6 +577,93 @@ class Tasks:
             return None  # the same Slack event came twice
         return tid
 
+    # -- the machine of a task ---------------------------------------------
+    @staticmethod
+    def _at(where: str, by: str, why: str) -> Dict[str, Any]:
+        return {"where_hint": where, "place_by": by, "place_why": why, "placed_at": db.now_iso(),
+                "auto_placed": int(by not in ("given", "default"))}
+
+    def pick_place(self, text: str, where: Optional[str] = None) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """(place columns, laptop room) of a task that enters the queue. A `where` that is no machine means that
+        nobody named one: the server when the text needs it (`tied`) or is about what lives there (`auto`, it may
+        still overflow), else the laptop when it has room now, else the server.
+        The room comes back only for the laptop: `_settle` (or the caller) checks its places after that."""
+        if where in WHERE_VALUES:
+            why = "Pedida para la laptop" if where == "laptop" else "Pedida para " + SERVER_LABEL
+            return self._at(where, "given", why), None
+        level = place.level((text or "").split("\n\nContexto:\n")[0])
+        if level == "tied":
+            return self._at("server", "tied", "Necesita " + SERVER_LABEL), None
+        if level == "prefers":
+            return self._at("server", "auto", HERE_BETTER), None
+        if SET_WHERE in WHERE_VALUES:  # the owner's setting: no look at the laptop, and the task may still overflow
+            why = "la laptop" if SET_WHERE == "laptop" else SERVER_LABEL
+            return self._at(SET_WHERE, "default", "Por defecto, " + why), None
+        return self._pick_laptop()
+
+    def _look(self) -> Dict[str, Any]:
+        """The room of the laptop. One look for a whole tick: a bus that hangs costs it one timeout, not one a task."""
+        looks = self._looks
+        if looks is None:
+            return place.read_room(self.sh, self.bus_bin())
+        if "room" not in looks:
+            looks["room"] = place.read_room(self.sh, self.bus_bin())
+        return looks["room"]
+
+    def _pick_laptop(self) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        room = self._look()
+        if not room["ok"]:
+            return self._at("server", "auto", "En %s: %s" % (SERVER_LABEL, room["why"])), None
+        return self._at("laptop", "auto", room["why"]), room
+
+    @staticmethod
+    def _asked(where: Optional[str]) -> Dict[str, Any]:
+        """The place columns of a task that is not queued yet: only a named machine is kept."""
+        return {"where_hint": where, "place_by": "given"} if where in WHERE_VALUES else {"where_hint": DEFAULT_WHERE}
+
+    # Places of the laptop that one measure of its room does not show: tasks that Polar sent there and still wait,
+    # and tasks that it claimed after the measure. Arguments: the task itself, the time of the measure.
+    TAKEN = ("(SELECT COUNT(*) FROM tasks o WHERE o.kind='task' AND o.id<>? AND ("
+             "(o.status='queued' AND o.auto_placed=1 AND o.where_hint='laptop')"
+             " OR (o.status='running' AND o.host='laptop' AND o.started_at>=?)))")
+
+    def _settle(self, tid: str, room: Optional[Dict[str, Any]]) -> None:
+        """Send an automatic laptop task to the server when the laptop has no place left for it. One statement, so
+        of several tasks in the same minute each one counts the others."""
+        if room:
+            self.conn.execute("UPDATE tasks SET where_hint='server', place_why=? WHERE id=? AND status='queued' AND "
+                              + self.TAKEN + ">=?", (LAPTOP_FULL, tid, tid, room["at"], room["free"]))
+
+    def _insert_queued(self, title: str, text: str, channel: str, thread_ts: Optional[str], msg_ts: Optional[str],
+                       where: Optional[str] = None) -> Optional[str]:
+        at, room = self.pick_place(text, where)
+        tid = self._insert("task", "queued", title, text, channel, thread_ts, msg_ts, **at)
+        if tid:
+            self._settle(tid, room)
+        return tid
+
+    def _insert_new(self, title: str, text: str, channel: str, thread_ts: Optional[str], msg_ts: Optional[str],
+                    where: Optional[str] = None) -> Optional[str]:
+        """A new task: to triage, or to the queue when triage is off."""
+        if not self.triage_on():
+            return self._insert_queued(title, text, channel, thread_ts, msg_ts, where)
+        return self._insert("task", "triage", title, text, channel, thread_ts, msg_ts, **self._asked(where))
+
+    def _queue(self, t: Dict[str, Any], where: Optional[str] = None, **fields: Any) -> bool:
+        """Put the task row `t` in the queue and choose its machine (`where`, else the one named when it was
+        created, else pick_place). The look at the laptop can take seconds, so the row must still have the status
+        that `t` shows: False when another process moved it."""
+        if where is None and t.get("place_by") == "given":
+            where = t["where_hint"]
+        at, room = self.pick_place(t["text"], where)
+        fields.update(at, status="queued", queue_notified=0, updated_at=db.now_iso())
+        cur = self.conn.execute("UPDATE tasks SET %s WHERE id=? AND status=? AND route_done=0" % ", ".join(
+            k + "=?" for k in fields), list(fields.values()) + [t["id"], t["status"]])
+        if cur.rowcount != 1:
+            return False
+        self._settle(t["id"], room)
+        return True
+
     @staticmethod
     def thread_refs(text: str, channel: str = "", own_thread: Optional[str] = None) -> List[str]:
         """Slack thread refs «<channel>:<ts>» in `text`: each permalink (a `thread_ts=` parameter wins over the
@@ -618,11 +717,12 @@ class Tasks:
         return None
 
     def create_task(self, channel: str, thread_ts: str, msg_ts: Optional[str], text: str,
-                    where: str = DEFAULT_WHERE, intake: bool = False,
+                    where: Optional[str] = None, intake: bool = False,
                     own_thread: Optional[str] = None, context: str = "") -> Optional[str]:
         """A new task. `intake` is a task that the owner wrote (DM or web): a Slack thread in it that a live or
         parked session owns sends the task straight to that session (no triage). `context` (from Mando) is added to the
-        task text as its own block; the thread scan and the status check read only `text`."""
+        task text as its own block; the thread scan and the status check read only `text`. No `where`: pick_place
+        chooses the machine when the task enters the queue."""
         full = text + (("\n\nContexto:\n" + context.strip()) if (context or "").strip() else "")
         if intake and self.triage_on():
             try:
@@ -633,19 +733,20 @@ class Tasks:
             if found:
                 return self._insert("task", "matched", clip_title(text), full, channel, thread_ts, msg_ts,
                                     match_session=found[0], match_label=found[1][:80], match_reason=OWNER_REASON,
-                                    match_conf="high", area=self.area_of_session(found[0]),
-                                    where_hint=where if where in WHERE_VALUES else DEFAULT_WHERE)
+                                    match_conf="high", area=self.area_of_session(found[0]), **self._asked(where))
         if intake and self.status_answer_on() and is_status_question(text):
             tid = self._insert("task", "answering", clip_title(text), full, channel, thread_ts, msg_ts,
-                               where_hint=where if where in WHERE_VALUES else DEFAULT_WHERE)
+                               **self._asked(where))
             if tid:
                 self.spawn(lambda: self.answer_status(tid))
             return tid
-        return self._insert("task", "triage" if self.triage_on() else "queued", clip_title(text), full, channel,
-                            thread_ts, msg_ts, where_hint=where if where in WHERE_VALUES else DEFAULT_WHERE)
+        return self._insert_new(clip_title(text), full, channel, thread_ts, msg_ts, where)
 
     def _back_to_triage(self, tid: str) -> None:
-        self.update(tid, status="triage" if self.triage_on() else "queued", queue_notified=0)
+        if self.triage_on():
+            self.update(tid, status="triage", queue_notified=0)
+        else:
+            self._queue(self.get(tid))
 
     def answer_status(self, tid: str) -> bool:
         """Answer a status question with `status-answer` (no session). Exit 0: post the answer in the thread, store a
@@ -805,7 +906,7 @@ class Tasks:
             if got.rowcount != 1:
                 raise ValueError("card %s already opened a handoff" % ok["id"])
         tid = self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", None,
-                           where_hint="laptop-only", requester=requester or None,
+                           where_hint="laptop-only", place_by="given", place_why="Pedida para la laptop", requester=requester or None,
                            area=self.area_of_session(sid), tier=tier)  # the helper works in the folder of the asker
         if approved:
             if tid:
@@ -882,19 +983,20 @@ class Tasks:
                                    (r.get("created_at") or db.now_iso(), t["id"])).rowcount
         return n
 
-    def create_leader_task(self, title: str, text: str, caller: str, requester: str = "", where: str = "server",
+    def create_leader_task(self, title: str, text: str, caller: str, requester: str = "", where: Optional[str] = None,
                            tier: Optional[str] = None, area: Optional[str] = None) -> Optional[str]:
         """A normal queued task (no triage, no notice when it is created) that the leader session opens for the
         owner. `caller` is the session that runs the command, as the CLI found it (never the --requester text):
         only the holder of the bus lane may open one, within a limit for each machine (leader_open). `where` is as in triage_set:
-        server, or laptop (the laptop claims it first, the server takes it after the grace).
+        server, or laptop (the laptop claims it first, the server takes it after the grace). None: pick_place
+        chooses, and a laptop at its limit gives way to the server.
         Raises ValueError with the reason."""
         caller = (caller or "").strip().lower()
         sid = caller if HANDOFF_SID.fullmatch(caller) else ""
         parts = (requester or "").split()
         if parts and parts[0].lower() != caller:
             raise ValueError("--requester nombra otra sesión: la sesión que llama se identifica sola.")
-        if where not in WHERE_VALUES:
+        if where is not None and where not in WHERE_VALUES:
             raise ValueError("--where es server o laptop")
         back = parts[1] if len(parts) > 1 else ""
         self.check_leader(sid)
@@ -906,18 +1008,28 @@ class Tasks:
                 "líder esté estacionado o cerrado); otro código = dilo en tu informe. Luego termina con tu polar "
                 "report de siempre.]\n\n%s"
                 % (sid[:8], sid, mark, " --place " + shlex.quote(back) if back else "", text.strip()))
-        if self.leader_open(where) >= LEADER_OPEN_MAX:
+        at, room = self.pick_place((title or "") + "\n" + text, where)  # not `body`: its first line is ours
+        if any(self.leader_open(m) >= LEADER_OPEN_MAX for m in {at["where_hint"], "server" if room else at["where_hint"]}):
             self.leader_results(force=True)  # a result of this minute frees its place now
+        if at["place_why"] == HERE_BETTER and self.leader_open("server") >= LEADER_OPEN_MAX:
+            at, room = self._pick_laptop()  # the server is only the better place: a laptop with room beats a refusal
         self.conn.execute("BEGIN IMMEDIATE")  # two calls at once must not both pass the limit
         try:
+            if room and self.leader_open("laptop") >= LEADER_OPEN_MAX:
+                at = self._at("server", "auto", "En %s: la laptop ya tiene %d tareas del líder" % (SERVER_LABEL, LEADER_OPEN_MAX))
+            elif room and self.conn.execute("SELECT " + self.TAKEN + " AS n",
+                                            ("", room["at"])).fetchone()["n"] >= room["free"]:
+                at = self._at("server", "auto", LAPTOP_FULL)
+            where = at["where_hint"]
             opened = self.leader_open(where)
             if opened >= LEADER_OPEN_MAX:
                 raise ValueError("límite de tareas del líder en cola o corriendo en %s: %d de %d; dile al dueño "
-                                 "antes de abrir más." % ("la laptop" if where == "laptop" else SERVER_LABEL,
-                                                          opened, LEADER_OPEN_MAX))
+                                 "antes de abrir más.%s" % (
+                                     "la laptop" if where == "laptop" else SERVER_LABEL, opened, LEADER_OPEN_MAX,
+                                     "" if at["place_by"] == "given" else " (%s.)" % at["place_why"]))
             tid = self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", LEADER_MARK + mark,
-                               where_hint=where, requester=" ".join([sid] + parts[1:]),  # the id as the bus has it
-                               area=area or self.area_of_session(sid), tier=tier)
+                               requester=" ".join([sid] + parts[1:]),  # the id as the bus has it
+                               area=area or self.area_of_session(sid), tier=tier, **at)
         except BaseException:
             try:
                 self.conn.execute("ROLLBACK")
@@ -948,11 +1060,11 @@ class Tasks:
         self.spawn(go)  # `deliver` may wake a session and take minutes: never inside the daemon's tick
 
     def create_agent_task(self, channel: str, thread_ts: str, text: str,
-                          where: str = DEFAULT_WHERE, msg_ts: Optional[str] = None) -> Optional[str]:
+                          where: Optional[str] = None, msg_ts: Optional[str] = None) -> Optional[str]:
         """An «Abro un agente» card, owner chose yes. The router already found no owner: skip triage.
-        `msg_ts` is needed when there is no thread (quiet mode): it keeps the task unique."""
-        return self._insert("task", "queued", clip_title(text), text, channel, thread_ts, msg_ts or thread_ts,
-                            where_hint=where if where in WHERE_VALUES else DEFAULT_WHERE)
+        `msg_ts` is needed when there is no thread (quiet mode): it keeps the task unique.
+        `where`: server, laptop, or anything else (the card says `auto`) for a machine that Polar chooses."""
+        return self._insert_queued(clip_title(text), text, channel, thread_ts, msg_ts or thread_ts, where)
 
     def create_steer(self, channel: str, thread_ts: Optional[str], msg_ts: Optional[str], text: str,
                      **target: Any) -> Optional[str]:
@@ -991,8 +1103,7 @@ class Tasks:
         first = self.original_request(who)
         if first:  # a follow-up click carries only the step text: the new session also needs the real question
             body += "\n\nLa petición original del dueño (tarea %s):\n%s" % (first[0], first[1][:MAX_CARD_QUOTE])
-        return self._insert("task", "triage" if self.triage_on() else "queued", clip_title(body), body, channel,
-                            thread, msg_ts or "card:" + req["id"], where_hint=DEFAULT_WHERE)
+        return self._insert_new(clip_title(body), body, channel, thread, msg_ts or "card:" + req["id"])
 
     def original_request(self, requester: str) -> Optional[Tuple[str, str]]:
         """(task id, text) of the owner task behind a requester (see db.task_of_requester), or None."""
@@ -1433,10 +1544,9 @@ class Tasks:
                 tid = self._insert("task", "matched", clip_title(text), text, pick["channel"], root, None,
                                    match_session=sess, match_label=(it.get("label") or sess)[:80],
                                    match_reason=(it.get("reason") or "")[:160], match_conf="high",
-                                   area=self.area_of_session(sess),
-                                   where_hint=it.get("where") if it.get("where") in WHERE_VALUES else DEFAULT_WHERE)
+                                   area=self.area_of_session(sess), **self._asked(it.get("where")))
             else:
-                tid = self.create_task(pick["channel"], root, None, text, it.get("where") or DEFAULT_WHERE)
+                tid = self.create_task(pick["channel"], root, None, text, it.get("where"))
             if tid:
                 ids.append(tid)
         return ids
@@ -1524,10 +1634,11 @@ class Tasks:
 
     # -- triage: does the task belong to an existing session? ----------------
     def triage_set(self, tid: str, match: Optional[str], label: str = "", confidence: str = "",
-                   reason: str = "", where: str = DEFAULT_WHERE, area: Optional[str] = None,
+                   reason: str = "", where: Optional[str] = None, area: Optional[str] = None,
                    tier: Optional[str] = None) -> bool:
         """The laptop router answers. `match=None` means a new session. Only a `triage` task accepts it.
-        `where` says where a new session runs: `laptop` (default, with grace) or `server` (no grace). `area` says in
+        `where` says where a new session runs: `laptop` (with grace) or `server` (no grace). None: Polar chooses
+        when the task enters the queue (pick_place). `area` says in
         which folder (AREAS) a new session starts. None: DEFAULT_AREA for a new session, the area of the matched
         session for a match (the matched session already works in its folder). `tier` (routine or build, None = not
         set) picks the start model of a new session in the bus (`start-flag --tier`); any other value is refused."""
@@ -1536,22 +1647,20 @@ class Tasks:
         t = self.get(tid)
         if not t or t["status"] != "triage":
             return False
-        if where not in WHERE_VALUES or (area is not None and area not in AREAS):
+        if where not in (None, *WHERE_VALUES) or (area is not None and area not in AREAS):
             return False
         if not match or confidence not in ("high", "medium"):
-            self.update(tid, status="queued", queue_notified=0, where_hint=where, area=area or DEFAULT_AREA,
-                        tier=tier)
-            return True
+            return self._queue(t, where, area=area or DEFAULT_AREA, tier=tier)
         # The area stays on a match too: «No, sesión nueva» or a failed route opens a new session in that folder.
-        self.update(tid, status="matched", where_hint=where, match_session=match, match_label=label[:80],
+        self.update(tid, status="matched", match_session=match, match_label=label[:80],
                     match_reason=reason[:160], match_conf=confidence, area=area or self.area_of_session(match),
-                    tier=tier)
+                    tier=tier, **(self._asked(where) if where else {}))
         return True
 
     def process_triage(self) -> None:
         for t in self.rows("task", "routefail"):
-            self.update(t["id"], status="queued", queue_notified=0)
-            self._card_done(t, "No pude entregarlo a %s; abro sesión nueva." % t["match_label"])
+            if self._queue(t):
+                self._card_done(t, "No pude entregarlo a %s; abro sesión nueva." % t["match_label"])
         """Post the thread message for each answered triage. A match routes at once (high or medium); no question.
         Rows already in `confirm` (older versions) still end through expire_triage, route_yes and route_new."""
         for t in self.rows("task", "matched"):
@@ -1579,13 +1688,12 @@ class Tasks:
                 self._back_to_triage(t["id"])
         for t in self.rows("task", "triage"):
             if now - _epoch(t["created_at"]) >= self.triage_timeout():
-                self.update(t["id"], status="queued", queue_notified=0)
-                if self.notices_on():
+                if self._queue(t) and self.notices_on():
                     self.say(t["channel"], t["thread_ts"], "Sin respuesta de la laptop; abro sesión nueva.")
         for t in self.rows("task", "confirm"):
             if now - _epoch(t["updated_at"]) >= self.confirm_timeout():
-                self.update(t["id"], status="queued", queue_notified=0)
-                self._card_done(t, "Sin respuesta; abro sesión nueva.")
+                if self._queue(t):
+                    self._card_done(t, "Sin respuesta; abro sesión nueva.")
 
     def _card_done(self, t: Dict[str, Any], text: str) -> None:
         if not t.get("card_ts"):
@@ -1605,7 +1713,8 @@ class Tasks:
         t = self.get(tid)
         if not t or t["status"] not in ("confirm", "routed") or t["route_done"]:
             return False
-        self.update(tid, status="queued", queue_notified=0)
+        if not self._queue(t):
+            return False
         self._card_done(t, "🧭 Sesión nueva. La abro…")
         self.status_line(tid, "🧭 Sesión nueva. La abro…")
         return True
@@ -1628,12 +1737,16 @@ class Tasks:
 
     # -- the loop ----------------------------------------------------------
     def tick(self) -> None:
-        for step in (self.catch_up_due, self.reap, self.follow_bus, self.leader_results, self.process_triage, self.expire_triage, self.process_plans, self.expire_plans, self.launch_queued, self.deliver_steers, self.sweep_steers, self.notify_steers, self.notify_claims,
-                     self.refresh_final, self.notify_outcomes, self.watch_coord):
-            try:
-                step()
-            except Exception as exc:  # one step must not stop the others
-                log.error("task step %s failed: %s", step.__name__, _code(exc))
+        self._looks = {}
+        try:
+            for step in (self.catch_up_due, self.reap, self.follow_bus, self.take_back, self.leader_results, self.process_triage, self.expire_triage, self.process_plans, self.expire_plans, self.launch_queued, self.deliver_steers, self.sweep_steers, self.notify_steers, self.notify_claims,
+                         self.refresh_final, self.notify_outcomes, self.watch_coord):
+                try:
+                    step()
+                except Exception as exc:  # one step must not stop the others
+                    log.error("task step %s failed: %s", step.__name__, _code(exc))
+        finally:
+            self._looks = None
 
     def coord_heartbeat(self) -> Path:
         return Path(os.environ.get("POLAR_COORD_HEARTBEAT")
@@ -1780,6 +1893,37 @@ class Tasks:
                 self.edit_in_place(t, ch["text"])
         return [{k: v for k, v in c.items() if k not in ("fields", "text")} for c in changes]
 
+    def take_back(self) -> int:
+        """Give the server the tasks that the laptop claimed and then closed on: the bus never saw the session and the
+        laptop is away. Two looks, TAKE_BACK_CONFIRM apart, with none between them that says otherwise: after an
+        outage of the server a session that works may still have its registration on the way. A new daemon starts
+        the count again. At most once each FOLLOW_BUS_EVERY, and no bus call with no such row. Any doubt (a bus error,
+        a laptop that is there: it settles its own claims) changes nothing. Returns how many it took back."""
+        now = time.monotonic()
+        if self._back_at is not None and now - self._back_at < FOLLOW_BUS_EVERY:
+            return 0
+        self._back_at = now
+        first, self._lost = self._lost, {}  # only what this look confirms goes back in
+        todo = [t for t in self.rows("task", "running") if t["host"] == "laptop" and t.get("session_id")
+                and t.get("started_at") and time.time() - _epoch(t["started_at"]) > TAKE_BACK_AFTER]
+        if not todo or not place.laptop_gone(self.sh, self.bus_bin(), TAKE_BACK_AFTER):
+            return 0
+        n = 0
+        for t in todo:
+            key = (t["id"], t["session_id"])
+            row = self.bus_json("session", t["session_id"])
+            if not isinstance(row, dict):
+                break  # a bus that hangs costs one timeout, not one for each task
+            if row:
+                continue
+            since = first.get(key, now)
+            if now - since < TAKE_BACK_CONFIRM:
+                self._lost[key] = since
+            elif self.unclaim(*key, "la laptop se cerró al abrirla"):
+                log.info("take_back: task %s, session %s never began", *key)
+                n += 1
+        return n
+
     def follow_plan(self, t: Dict[str, Any], bus: Dict[str, Dict[str, Any]],
                     live: Optional[set] = None) -> Optional[Dict[str, Any]]:
         """The change that makes task `t` match its bus session, or None. `live`: the task-* tmux names here."""
@@ -1862,16 +2006,19 @@ class Tasks:
         queued = self.rows("task", "queued")
         now = time.time()
         used: Optional[int] = None  # read once each tick, and only when a task can start
+        waiting = len([t for t in queued if is_leader(t) and t.get("where_hint") == "server"
+                       and not t.get("delivered_at")])  # as leader_open counts them
         for pos, t in enumerate(queued):
             if t.get("where_hint") == "laptop-only":
                 continue  # a handoff: only the laptop takes it
-            if t.get("where_hint") != "server" and now - _epoch(t["updated_at"]) < self.laptop_grace():
+            here = t.get("where_hint") == "server"
+            if not here and now - _epoch(t.get("placed_at") or t["updated_at"]) < self.laptop_grace(t["auto_placed"]):
                 continue  # the laptop may claim it first
-            if (t.get("where_hint") != "server" and str(t.get("msg_ts") or "").startswith(LEADER_MARK)
-                    and self.leader_open("server") >= LEADER_OPEN_MAX):
+            wait = {} if here or not t.get("place_by") else {"place_why": BOTH_FULL}  # the laptop may still take it
+            if is_leader(t) and self.leader_open("server") - (waiting if here else 0) >= LEADER_OPEN_MAX:
                 # A laptop task that the laptop did not take: here it would use a slot of the server. It waits.
-                if not t["queue_notified"]:
-                    self.update(t["id"], queue_notified=1)
+                # One that the laptop gave back (unclaim) has the hint server and counts only what already runs.
+                if not t["queue_notified"] and self._tell_waits(t["id"], **wait):
                     self.status_line(t["id"], "⏳ En cola: la laptop no la tomó y %s ya tiene %d tareas del "
                                               "líder." % (SERVER_LABEL, LEADER_OPEN_MAX))
                 continue
@@ -1882,9 +2029,14 @@ class Tasks:
             if ok:
                 self.launch(t)
                 return  # one launch each tick: memory settles between starts
-            if not t["queue_notified"]:
-                self.update(t["id"], queue_notified=1)
+            if not t["queue_notified"] and self._tell_waits(t["id"], **wait):
                 self.status_line(t["id"], "⏳ En cola: %d antes" % (used + pos))
+
+    def _tell_waits(self, tid: str, **fields: Any) -> bool:
+        """Mark a queued task as waiting. False when the laptop claimed it in this moment: its row stays as it is."""
+        fields.update(queue_notified=1, updated_at=db.now_iso())
+        return self.conn.execute("UPDATE tasks SET %s WHERE id=? AND status='queued'" % ", ".join(
+            k + "=?" for k in fields), list(fields.values()) + [tid]).rowcount == 1
 
     def launch(self, t: Dict[str, Any]) -> bool:
         claude = self.claude_bin()
@@ -1896,8 +2048,12 @@ class Tasks:
             self.tell_leader(t, "no encuentro claude en %s" % SERVER_LABEL)
             return False
         # Take the task first: the laptop may claim it in the same moment (overflow). Only one of the two wins.
-        cur = self.conn.execute("UPDATE tasks SET status='running', updated_at=? WHERE id=? AND kind='task'"
-                                " AND status='queued'", (db.now_iso(), t["id"]))
+        cur = self.conn.execute(
+            "UPDATE tasks SET status='running', updated_at=?,"
+            " place_by=CASE where_hint WHEN 'laptop' THEN 'grace' ELSE place_by END,"
+            " place_why=CASE where_hint WHEN 'laptop' THEN ? ELSE place_why END"
+            " WHERE id=? AND kind='task' AND status='queued'",
+            (db.now_iso(), "En %s: la laptop no la tomó" % SERVER_LABEL, t["id"]))
         if cur.rowcount != 1:
             return False
         try:  # the task is ours now: a start that cannot write its files ends as failed, it does not stay «running»
@@ -1989,10 +2145,12 @@ class Tasks:
     # -- laptop placement -----------------------------------------------------
     def queue_list(self) -> List[Dict[str, Any]]:
         # overflow: the server could not start it (slots full or low memory), so the laptop may take it even when
-        # where_hint is server (coordination slice 6).
+        # where_hint is server (coordination slice 6). Not a task that has to run on the server (`fixed`).
         # `cwd`: the folder of the new session, as ~/<name> (each machine has its own home).
         return [dict(public_triage(t), tier=t.get("tier"), where_hint=t.get("where_hint") or DEFAULT_WHERE,
-                     overflow=bool(t.get("queue_notified")), area=self.area_or_default(t),
+                     overflow=bool(t.get("queue_notified")) and not self.fixed(t), area=self.area_or_default(t),
+                     auto_placed=bool(t.get("auto_placed")), place_by=t.get("place_by"), place_why=t.get("place_why"),
+                     requester=t.get("requester"),  # server-tasks tells this session when its step cannot start
                      cwd="~/" + AREAS[self.area_or_default(t)][1])
                 for t in self.rows("task", "queued")]
 
@@ -2000,14 +2158,43 @@ class Tasks:
     def area_or_default(t: Dict[str, Any]) -> str:
         return t.get("area") if t.get("area") in AREAS else DEFAULT_AREA
 
+    @staticmethod
+    def fixed(t: Dict[str, Any]) -> bool:
+        """Only the server may run it: the task names it, or somebody asked for it. The same rule is in `claim`."""
+        return t.get("where_hint") == "server" and t.get("place_by") in ("given", "tied")
+
     def claim(self, tid: str, host: str, tab: str, session: str, pane: str = "") -> bool:
-        """The laptop takes a queued task. Atomic: only one of laptop and server wins."""
+        """The laptop takes a queued task. Atomic: only one of laptop and server wins. A task that is `fixed` to
+        the server is refused."""
         now = db.now_iso()
         cur = self.conn.execute(
-            "UPDATE tasks SET status='running', host=?, session_id=?, requester=?, laptop_tab=?, notified=0,"
-            " started_at=?, updated_at=? WHERE id=? AND kind='task' AND status='queued'",
-            (host, session, ("%s %s" % (session, pane)).strip(), tab, now, now, tid))
+            "UPDATE tasks SET status='running', host=?, session_id=?, asked_by=requester, requester=?, laptop_tab=?,"
+            " notified=0, started_at=?, updated_at=?,"
+            " place_by=CASE where_hint WHEN 'server' THEN 'overflow' ELSE place_by END,"
+            " place_why=CASE where_hint WHEN 'server' THEN ?"
+            " WHEN 'laptop' THEN CASE WHEN auto_placed THEN 'Laptop libre' ELSE 'Pedida para la laptop' END"
+            " ELSE place_why END"
+            " WHERE id=? AND kind='task' AND status='queued'"
+            " AND NOT (where_hint='server' AND COALESCE(place_by,'') IN ('given','tied'))",
+            (host, session, ("%s %s" % (session, pane)).strip(), tab, now, now,
+             "En la laptop: %s lleno" % SERVER_LABEL, tid))
         return cur.rowcount == 1  # notify_claims posts the thread message (the CLI has no Slack client)
+
+    def unclaim(self, tid: str, session: str, why: str = "") -> bool:
+        """The laptop gives back a task it claimed and could not open. Only the session that holds it can, while it
+        runs: a second or late call changes nothing. The server takes it with no grace (a `laptop-only` step waits
+        for the laptop again), and `requester` is again who asked for the task."""
+        why = " ".join((why or "").split())[:80] or "la laptop no pudo abrirla"
+        now = db.now_iso()
+        cur = self.conn.execute(
+            "UPDATE tasks SET status='queued', requester=asked_by, asked_by=NULL, session_id=NULL, laptop_tab=NULL,"
+            " host=?, started_at=NULL, notified=0, queue_notified=0, updated_at=?, placed_at=?,"
+            " place_by=CASE where_hint WHEN 'laptop-only' THEN place_by ELSE 'grace' END,"
+            " place_why=CASE where_hint WHEN 'laptop-only' THEN 'Espera a la laptop: ' ELSE ? END || ?,"
+            " where_hint=CASE where_hint WHEN 'laptop-only' THEN 'laptop-only' ELSE 'server' END"
+            " WHERE id=? AND kind='task' AND status='running' AND host='laptop' AND session_id=? AND session_id<>''",
+            (SERVER_HOST, now, now, "En %s: " % SERVER_LABEL, why, tid, session))
+        return cur.rowcount == 1
 
     def task_done(self, tid: str) -> bool:
         """The laptop reports that the tab of a laptop task closed."""
@@ -2219,8 +2406,7 @@ class Tasks:
                     "Último resultado: %s. Si una sesión ya lleva este tema, es de ella.]" % (
                         what, text, what, " (%s)" % why if why else "", last))
             if s.get("thread_ts"):
-                tid = self._insert("task", "triage" if self.triage_on() else "queued", clip_title(body), body,
-                                   s["channel"], s["thread_ts"], "steer:" + s["id"], where_hint=DEFAULT_WHERE)
+                tid = self._insert_new(clip_title(body), body, s["channel"], s["thread_ts"], "steer:" + s["id"])
         except Exception:
             log.exception("steer %s could not open a task", s["id"])
         if tid:
@@ -2390,10 +2576,10 @@ def validate_plan(raw: Any, n: int) -> Dict[str, Any]:
             for f in ("reason", "session", "label"):
                 if not isinstance(it.get(f, ""), str):
                     raise ValueError("item %d: `%s` must be text" % (i, f))
-            if it.get("where", DEFAULT_WHERE) not in WHERE_VALUES:
+            if it.get("where") not in (None, *WHERE_VALUES):
                 raise ValueError("item %d: `where` must be laptop or server" % i)
             seen.append(i)
-            items.append({"i": i, "where": it.get("where", DEFAULT_WHERE), "title": blocks.clip(" ".join(it["title"].split()), TITLE_MAX),
+            items.append({"i": i, "where": it.get("where"), "title": blocks.clip(" ".join(it["title"].split()), TITLE_MAX),
                           "reason": blocks.clip(" ".join((it.get("reason") or "").split()), 140),
                           "session": (it.get("session") or "").strip(),
                           "label": blocks.clip(" ".join((it.get("label") or "").split()), 80),
@@ -2410,7 +2596,7 @@ def validate_plan(raw: Any, n: int) -> Dict[str, Any]:
 
 def public_task(t: Dict[str, Any]) -> Dict[str, Any]:
     keys = ("id", "title", "status", "host", "tmux", "session_id", "thread_ts", "channel",
-            "created_at", "started_at", "finished_at", "tier")
+            "created_at", "started_at", "finished_at", "tier", "place_by", "place_why")
     d = {k: t.get(k) for k in keys}
     d["activity_at"] = t.get("updated_at")
     return d
@@ -2482,6 +2668,10 @@ def resolve_session(rows: Dict[str, Dict[str, Any]], sid: Optional[str]) -> Opti
             return cur
         cur = max(nxt, key=lambda r: ({"live": 2, "parked": 1}.get(bus_state(r), 0), str(r.get("last_seen") or "")))
         seen.add(str(cur["session_id"]))
+
+
+def is_leader(t: Dict[str, Any]) -> bool:
+    return str(t.get("msg_ts") or "").startswith(LEADER_MARK)
 
 
 def server_tmux(row: Dict[str, Any]) -> bool:

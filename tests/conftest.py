@@ -1,6 +1,6 @@
 import pytest
 
-from polar import db
+from polar import db, tasks
 from polar.core import Polar
 
 OWNER = "U0000000000"
@@ -144,3 +144,11 @@ def _no_ambient_session(monkeypatch):
 def _report_evidence_off(monkeypatch):
     """Most tests send short report texts; tests/test_report_evidence.py turns the rule back on."""
     monkeypatch.setenv("POLAR_REPORT_EVIDENCE", "off")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_laptop_room(monkeypatch):
+    """No test asks the real agent-bus if the laptop has room: the answer would change with the hour."""
+    real = tasks.default_sh
+    monkeypatch.setattr(tasks, "default_sh",
+                        lambda argv, timeout=15: (None, "") if "laptop-room" in argv else real(argv, timeout))

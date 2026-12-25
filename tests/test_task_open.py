@@ -80,13 +80,13 @@ def test_leader_opens_a_queued_task(bus, run):
     rc, out, _ = run("--tier", "routine", "--area", "personal", requester=None)
     assert rc == 0
     [t] = rows()
-    assert json.loads(out) == {"id": t["id"], "where": "server", "status": "queued"}
+    assert json.loads(out) == {"id": t["id"], "where": "server", "status": "queued", "place_by": "auto",
+                               "place_why": "En el servidor: no pude ver si la laptop tiene lugar"}
     assert (t["kind"], t["status"], t["where_hint"], t["tier"], t["area"]) == (
         "task", "queued", "server", "routine", "personal")
     assert t["requester"] == SID and t["title"] == "Tarifas" and t["thread_ts"] == ""
     assert t["msg_ts"].startswith("leader:") and "--place" not in t["text"]
-    [(argv, timeout)] = bus.calls
-    assert argv == [BUS, "lane", "who", "leader", "--json"] and timeout == 5
+    assert bus.calls == [([BUS, "lane", "who", "leader", "--json"], 5), ([BUS, "laptop-room", "--json"], 3)]
 
 
 def test_return_instruction_is_one_first_line(bus, run):
@@ -184,7 +184,7 @@ def test_environment_does_not_loosen_the_gate(bus, run, monkeypatch):
     assert run()[0] == 2 and len(rows()) == 8
     asked = [argv[1:] for argv, _ in bus.calls]
     assert asked.count(["lane", "who", "leader", "--json"]) == 9
-    assert all(a[0] in ("lane", "deliveries") for a in asked)  # deliveries: a full limit looks for a result
+    assert all(a[0] in ("lane", "deliveries", "laptop-room") for a in asked)  # deliveries: a full limit looks for a result
 
 
 def test_open_limit_counts_queued_and_running(bus, run):

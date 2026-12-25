@@ -113,7 +113,7 @@ NEW_COLUMNS = {
     "orig_channel_name": "TEXT",
     "reopened_at": "TEXT",
     "replaces": "TEXT",
-    "agent_where": "TEXT",  # set on an «Abro un agente» card: where the new session runs
+    "agent_where": "TEXT",  # set on an «Abro un agente» card: server, laptop or auto (Polar chooses)
     "email_cc": "TEXT",
     "email_subject": "TEXT",
     "email_to": "TEXT",  # who the mail goes to, read from the thread at delivery (gmail.reply_to); the send uses it
@@ -141,6 +141,11 @@ TASK_NEW_COLUMNS = {
     "tier": "TEXT",  # routine or build (tasks.TIERS), set by the router in triage; NULL = as before (opus)
     "area": "TEXT NOT NULL DEFAULT 'work'",  # the folder of a new session (tasks.AREAS)
     "delivered_at": "TEXT",  # a task of the leader: when the bus got its result. It holds no place of the leader then
+    "place_by": "TEXT",   # who chose the machine: given, auto, tied, overflow, grace (NULL: not chosen yet, or old)
+    "place_why": "TEXT",  # the same for the owner, in short Spanish
+    "placed_at": "TEXT",  # when the machine was chosen: the laptop grace counts from here
+    "auto_placed": "INTEGER NOT NULL DEFAULT 0",  # 1: nobody named a machine; it stays 1 when the task moves
+    "asked_by": "TEXT",   # `requester` before a laptop claim wrote over it (unclaim puts it back)
 }
 
 

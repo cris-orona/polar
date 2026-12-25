@@ -79,6 +79,10 @@ def check_context(context: str) -> Optional[str]:
 CONTEXT_HELP = "Por qué lo pides: español, una línea simple, sin códigos del sistema (max 280 caracteres)."
 
 
+WHERE_HELP = ("server or laptop (browser or local Supabase). Not given: Polar chooses, the laptop when it has room, else "
+              "the server. A task with --where server never moves to the laptop")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="polar")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -123,7 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="the task for the new session: what to do, Slack permalink, sender")
             a.add_argument("--channel", help="channel of the source message")
             a.add_argument("--reply-to", help="ts of the source message (the card quotes it)")
-            a.add_argument("--where", default="server", choices=["server", "laptop"])
+            a.add_argument("--where", choices=["server", "laptop"], help=WHERE_HELP)
         else:
             a.add_argument("--option", action="append", default=[], required=True)
             if kind == "decision":
@@ -256,8 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
     ts_.add_argument("--confidence", choices=["high", "medium"],
                      help="high or medium: Polar routes at once, without asking the owner (medium says «coincidencia probable»)")
     ts_.add_argument("--reason", default="")
-    ts_.add_argument("--where", choices=["laptop", "server"], default="server",
-                     help="where a new session runs: server (default, at once) or laptop (with grace; browser or local Supabase)")
+    ts_.add_argument("--where", choices=["laptop", "server"], default=None,
+                     help=WHERE_HELP)
     ts_.add_argument("--tier", choices=["routine", "build"], default=None,
                      help="the kind of work: routine (answer, look up, read data, card, report) starts on Sonnet; "
                           "build (code, migration, design, money or permission logic, production step, unclear scope) "
@@ -286,6 +290,12 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--session", required=True)
     cl.add_argument("--pane", default="")
 
+    uc = sub.add_parser("unclaim", help="the laptop gives back claimed task <id>; exit 1 when that session does not "
+                                        "hold it")
+    uc.add_argument("id")
+    uc.add_argument("--session", required=True, help="the session id of the claim")
+    uc.add_argument("--why", default="", help="short Spanish reason: the owner reads it")
+
     ho = sub.add_parser("handoff", help="hand one step to a new laptop session (browser, laptop MCP)")
     ho.add_argument("--title", required=True)
     ho.add_argument("--text-file", required=True, help="the step; - reads stdin")
@@ -304,8 +314,8 @@ def build_parser() -> argparse.ArgumentParser:
     to.add_argument("--requester", default="",
                     help='"<session id> <tmux or pane name>" of the leader, for the place of the answer. Not '
                          "given: this session. The id must be the one of the session that runs the command")
-    to.add_argument("--where", choices=["server", "laptop"], default="server",
-                    help="server (default, at once) or laptop (with grace; browser or local Supabase)")
+    to.add_argument("--where", choices=["server", "laptop"], default=None,
+                    help=WHERE_HELP)
     to.add_argument("--tier", choices=["routine", "build"], default=None,
                     help="routine starts on Sonnet; build on Opus. Not given: Opus")
     to.add_argument("--area", choices=["work", "personal"], default=None,
@@ -797,7 +807,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
             target_channel=args.channel, options=[{"key": "agent", "label": "Abrir agente"},
                                                   {"key": "no", "label": "No"}],
             expires_hours=args.expires_hours, requester_label=args.requester_label,
-            reply_to_ts=args.reply_to, replaces=args.replaces, agent_where=args.where)
+            reply_to_ts=args.reply_to, replaces=args.replaces, agent_where=args.where or "auto")
     else:
         if _refuse_similar(args):
             return 2
@@ -1015,6 +1025,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.id, args.host, args.tab, args.session, args.pane)
             _out({"id": args.id, "claimed": ok})
             return 0 if ok else 1
+        if args.cmd == "unclaim":
+            from polar.tasks import Tasks
+            ok = Tasks(db.connect(), None, "").unclaim(args.id, args.session, args.why)
+            _out({"id": args.id, "unclaimed": ok})
+            return 0 if ok else 1
         if args.cmd == "handoff":
             from polar.tasks import Tasks
             text = sys.stdin.read() if args.text_file == "-" else open(args.text_file).read()
@@ -1040,15 +1055,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             import sqlite3
             try:  # the caller says who it is (its live id, as the bus has it), not the --requester text
-                tid = Tasks(db.connect(), None, "").create_leader_task(args.title, text, find_session_id(live_first=True),
-                                                                      args.requester, args.where, args.tier, args.area)
+                tk = Tasks(db.connect(), None, "")
+                tid = tk.create_leader_task(args.title, text, find_session_id(live_first=True),
+                                            args.requester, args.where, args.tier, args.area)
             except (ValueError, sqlite3.Error) as e:  # a locked database refuses too
                 print("polar: " + str(e), file=sys.stderr)
                 return 2
             if not tid:
                 print("polar: no pude crear la tarea", file=sys.stderr)
                 return 2
-            _out({"id": tid, "where": args.where, "status": "queued"})
+            t = tk.get(tid)
+            _out({"id": tid, "where": t["where_hint"], "status": "queued", "place_by": t["place_by"],
+                  "place_why": t["place_why"]})
             return 0
         if args.cmd == "task-done":
             from polar.tasks import Tasks
