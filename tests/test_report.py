@@ -238,6 +238,22 @@ def test_resume_keeps_bus_model(conn, tmp_path, monkeypatch):
     assert [c for c in sh.calls if c[1] == "resume-flag"][0][2] == SID
 
 
+def test_resume_keeps_bus_effort(conn, tmp_path, monkeypatch):
+    cmd, sh = _resume_cmd(conn, tmp_path, monkeypatch, flag=(0, "--effort xhigh\n"))
+    assert "--effort xhigh --resume " + SID in cmd and "--model" not in cmd
+    assert [c for c in sh.calls if c[1] == "resume-flag"][0][2:] == [SID, "--with-effort"]
+
+
+@pytest.mark.parametrize("asked,tier,want", [("max", "build", "--effort max "), (None, "routine", ""), (None, "build", ""),
+                                             ("huge", "build", ""), (None, None, "")])
+@pytest.mark.parametrize("answer", [(0, "\n"), (1, "boom"), (None, "")])
+def test_resume_with_an_older_bus_uses_only_the_asked_effort(conn, tmp_path, monkeypatch, asked, tier, want, answer):
+    tid = Tasks(conn, None, OWNER)._insert("task", "done", "t", "t", "", "", "m1", tier=tier, effort=asked)
+    conn.execute("UPDATE tasks SET session_id=? WHERE id=?", (SID, tid))
+    cmd, _ = _resume_cmd(conn, tmp_path, monkeypatch, flag=answer)
+    assert "auto " + want + "--resume " + SID in cmd
+
+
 @pytest.mark.parametrize("answer", [(1, ""), (0, ""), (0, "--model x; rm -rf /"), (0, "hola"), (1, "--model opus")])
 def test_resume_without_valid_flag_passes_no_model(conn, tmp_path, monkeypatch, answer):
     cmd, _ = _resume_cmd(conn, tmp_path, monkeypatch, flag=answer)

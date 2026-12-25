@@ -415,7 +415,8 @@ def test_routine_launch_passes_tier_and_adds_the_line(tk, sh, tmp_path):
     tk.tick()
     row = tk.get(a)
     assert row["status"] == "running"
-    assert sh.of("start-flag")[0][2:] == ["--session", row["session_id"], "--text=" + row["text"], "--tier", "routine"]
+    assert sh.of("start-flag")[0][2:] == ["--session", row["session_id"], "--text=" + row["text"], "--tier", "routine",
+                                            "--with-effort"]
     brief = (tmp_path / "data/briefs" / (row["tmux"] + ".txt")).read_text()
     assert "triaged as routine and runs on Sonnet" in brief and "[opus: <reason>]" in brief
 
@@ -428,7 +429,9 @@ def test_build_and_no_tier_launch_as_before(tk, sh, tmp_path):
     tk.tick()
     tk.tick()
     calls = sh.of("start-flag")
-    assert calls[0][5:] == ["--tier", "build"] and len(calls[1]) == 5  # no tier: the old command line
+    assert calls[0][5:] == ["--tier", "build", "--with-effort"] and calls[1][5:] == ["--with-effort"]
+    starts = [c[-1] for c in sh.of("new-session")]
+    assert "--model opus --effort high " in starts[0] and "--effort" not in starts[1]  # the fake bus is an older one
     for tid in (a, b):
         row = tk.get(tid)
         brief = (tmp_path / "data/briefs" / (row["tmux"] + ".txt")).read_text()
@@ -441,4 +444,4 @@ def test_routine_launch_without_a_bus_answer_falls_back_to_opus(tk, sh):
     a = new_task(tk)
     assert tk.triage_set(a, None, where="server", tier="routine")
     tk.tick()
-    assert sh.of("new-session")[0][-1].count("--model opus ") == 1
+    assert sh.of("new-session")[0][-1].count("--model opus --effort medium ") == 1

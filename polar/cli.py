@@ -318,6 +318,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help=WHERE_HELP)
     to.add_argument("--tier", choices=["routine", "build"], default=None,
                     help="routine starts on Sonnet; build on Opus. Not given: Opus")
+    to.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default=None,
+                    help="reasoning effort of the session. Not given: build = high, routine = medium, no tier = "
+                         "the setting of the machine")
     to.add_argument("--area", choices=["work", "personal"], default=None,
                     help="the folder of the new session. Not given: the area of the leader's task")
 
@@ -1057,7 +1060,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:  # the caller says who it is (its live id, as the bus has it), not the --requester text
                 tk = Tasks(db.connect(), None, "")
                 tid = tk.create_leader_task(args.title, text, find_session_id(live_first=True),
-                                            args.requester, args.where, args.tier, args.area)
+                                            args.requester, args.where, args.tier, args.area,
+                                            args.effort)
             except (ValueError, sqlite3.Error) as e:  # a locked database refuses too
                 print("polar: " + str(e), file=sys.stderr)
                 return 2

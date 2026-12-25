@@ -89,6 +89,54 @@ def test_leader_opens_a_queued_task(bus, run):
     assert bus.calls == [([BUS, "lane", "who", "leader", "--json"], 5), ([BUS, "laptop-room", "--json"], 3)]
 
 
+def test_effort_is_stored_and_reaches_the_laptop_queue(bus, run, capsys):
+    assert run("--tier", "build", "--effort", "xhigh", "--where", "laptop")[0] == 0
+    assert run("--tier", "build")[0] == 0
+    a, b = rows()
+    assert a["effort"] == "xhigh" and b["effort"] is None
+    assert cli.main(["queue", "--json"]) == 0
+    assert [q["effort"] for q in json.loads(capsys.readouterr().out)] == ["xhigh", None]
+
+
+def test_bad_effort_is_refused(bus, run, capsys):
+    with pytest.raises(SystemExit) as e:
+        run("--effort", "huge")
+    err = capsys.readouterr().err
+    assert e.value.code == 2 and "--effort" in err and "xhigh" in err and not rows()
+    with pytest.raises(ValueError, match="--effort"):
+        Tasks(db.connect(), None, "").create_leader_task("t", "x", SID, effort="huge")
+
+
+@pytest.mark.parametrize("extra,answer,want", [
+    (("--effort", "max"), (0, "--model opus --effort max\n"), "--model opus --effort max "),
+    (("--effort", "max"), (0, "--model opus\n"), "--model opus --effort max "),  # an older bus
+    (("--effort", "low", "--tier", "build"), None, "--model opus --effort low "),  # the bus fails
+    (("--tier", "routine"), None, "--model opus --effort medium "),
+    ((), (0, "--model opus\n"), "--model opus --session-id"),
+])
+def test_server_start_passes_the_effort(bus, run, monkeypatch, tmp_path, extra, answer, want):
+    for name, value in (("POLAR_WORK_DIR", "w"), ("POLAR_PERSONAL_DIR", "p"), ("POLAR_CLAUDE_JSON", "c.json")):
+        monkeypatch.setenv(name, str(tmp_path / value))
+    monkeypatch.setenv("POLAR_CLAUDE_BIN", "/x/claude")
+    assert run(*extra)[0] == 0
+    calls = []
+
+    def sh(argv, timeout=15):
+        calls.append(argv)
+        if argv[1] == "start-flag":
+            if answer is None:
+                raise OSError("no bus")
+            return answer
+        return 0, ""
+    tk = Tasks(db.connect(), None, "", sh=sh)
+    monkeypatch.setattr(tk, "status_line", lambda *a, **k: None)
+    assert tk.launch(tk.rows("task")[0])
+    [start] = [c for c in calls if c[1] == "start-flag"]
+    assert "--with-effort" in start and ("--effort" in start) == ("--effort" in extra)
+    [new] = [c[-1] for c in calls if c[1] == "new-session"]
+    assert want in new
+
+
 def test_return_instruction_is_one_first_line(bus, run):
     assert run()[0] == 0
     [t] = rows()

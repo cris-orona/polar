@@ -220,21 +220,26 @@ def fill_thread(template: str, thread: Optional[str], **kw: Any) -> str:
     return out if thread else NO_THREAD_ARG.sub("", out)
 
 
-MODEL_FLAG_RE = re.compile(r"--model ([A-Za-z0-9._:\[\]-]+)")
+MODEL_FLAG_RE = re.compile(r"(?:--model ([A-Za-z0-9._:\[\]-]+))?(?:(?:^| )--effort (low|medium|high|xhigh|max))?")
 TIERS = ("routine", "build")  # the router's answer on the kind of work: routine starts on Sonnet, build on Opus
+EFFORTS = ("low", "medium", "high", "xhigh", "max")  # the levels of `claude --effort`
+TIER_EFFORT = {"build": "high", "routine": "medium"}  # as in agent-bus: used here when the bus names no effort
 START_FALLBACK = "--model opus "  # the bus did not answer: never start with no flag (see start_model_flag)
 
 
-def parse_model_flag(rc: Optional[int], out: str, fallback: str) -> str:
-    """The `--model M ` flag in an answer of `agent-bus start-flag` or `resume-flag`. An empty line: no flag.
-    A failed call or odd text: `fallback`."""
-    if rc != 0:
-        return fallback
-    line = (out or "").strip()
-    if not line:
-        return ""
-    m = MODEL_FLAG_RE.fullmatch(line)
-    return "--model %s " % shlex.quote(m.group(1)) if m else fallback
+def want_effort(effort: Optional[str], tier: Optional[str]) -> str:
+    """The effort of a session when the bus names none: the asked level, else the default of the tier, else ""."""
+    return effort if effort in EFFORTS else TIER_EFFORT.get(tier or "", "")
+
+
+def parse_model_flag(rc: Optional[int], out: str, fallback: str, effort: str = "") -> str:
+    """The `--model M --effort E ` flags (each optional) in an answer of `agent-bus start-flag` or `resume-flag`.
+    An empty line: no model flag. A failed call or odd text: `fallback`. `effort`: the level to add when the answer
+    has none (an older bus, or no good answer)."""
+    m = MODEL_FLAG_RE.fullmatch((out or "").strip()) if rc == 0 else None
+    model = fallback if m is None else "--model %s " % shlex.quote(m.group(1)) if m.group(1) else ""
+    level = (m.group(2) if m else "") or effort
+    return model + ("--effort %s " % level if level else "")
 
 
 # Path of the polar command inside a task session. POLAR_TASK_RULES adds your own rules to the brief (after «no browser»).
@@ -984,12 +989,14 @@ class Tasks:
         return n
 
     def create_leader_task(self, title: str, text: str, caller: str, requester: str = "", where: Optional[str] = None,
-                           tier: Optional[str] = None, area: Optional[str] = None) -> Optional[str]:
+                           tier: Optional[str] = None, area: Optional[str] = None,
+                           effort: Optional[str] = None) -> Optional[str]:
         """A normal queued task (no triage, no notice when it is created) that the leader session opens for the
         owner. `caller` is the session that runs the command, as the CLI found it (never the --requester text):
         only the holder of the bus lane may open one, within a limit for each machine (leader_open). `where` is as in triage_set:
         server, or laptop (the laptop claims it first, the server takes it after the grace). None: pick_place
         chooses, and a laptop at its limit gives way to the server.
+        `effort`: the reasoning effort of the session (EFFORTS); None = the default of the tier (TIER_EFFORT).
         Raises ValueError with the reason."""
         caller = (caller or "").strip().lower()
         sid = caller if HANDOFF_SID.fullmatch(caller) else ""
@@ -998,6 +1005,8 @@ class Tasks:
             raise ValueError("--requester nombra otra sesión: la sesión que llama se identifica sola.")
         if where is not None and where not in WHERE_VALUES:
             raise ValueError("--where es server o laptop")
+        if effort is not None and effort not in EFFORTS:
+            raise ValueError("--effort es " + ", ".join(EFFORTS))
         back = parts[1] if len(parts) > 1 else ""
         self.check_leader(sid)
         mark = uuid.uuid4().hex[:12]
@@ -1029,7 +1038,7 @@ class Tasks:
                                      "" if at["place_by"] == "given" else " (%s.)" % at["place_why"]))
             tid = self._insert("task", "queued", clip_title(title or text), body, OWNER_DM, "", LEADER_MARK + mark,
                                requester=" ".join([sid] + parts[1:]),  # the id as the bus has it
-                               area=area or self.area_of_session(sid), tier=tier, **at)
+                               area=area or self.area_of_session(sid), tier=tier, effort=effort, **at)
         except BaseException:
             try:
                 self.conn.execute("ROLLBACK")
@@ -2079,7 +2088,7 @@ class Tasks:
         path_env = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin",
                                     "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
         extra = os.environ.get("POLAR_CLAUDE_ARGS", "--permission-mode auto")  # same mode as laptop sessions
-        flag = self.start_model_flag(sid, t.get("text") or "", t.get("tier"))  # the bus holds the rule and records the choice
+        flag = self.start_model_flag(sid, t.get("text") or "", t.get("tier"), t.get("effort"))  # the bus holds the rule and records the choice
         cmd = "env PATH=%s POLAR_TASK_ID=%s POLAR_SESSION_ID=%s %s %s %s--session-id %s \"$(cat %s)\"" % (
             shlex.quote(path_env), t["id"], sid, shlex.quote(claude), extra, flag, sid,
             shlex.quote(str(bfile)))
@@ -2094,31 +2103,38 @@ class Tasks:
             t["title"], SERVER_LABEL, name))
         return True
 
-    def start_model_flag(self, sid: str, text: str, tier: Optional[str] = None) -> str:
+    def start_model_flag(self, sid: str, text: str, tier: Optional[str] = None, effort: Optional[str] = None) -> str:
         """The --model flag of a new task session. The rule lives in the bus (`agent-bus start-flag`): opus, fable
         for a hard task ([difícil], [dificil] or [fable] in `text`), env AGENT_TASK_MODEL wins (empty: no flag),
         opus while the weekly Fable limit is used up. The bus also records the choice for `sid`, so a handoff, a
         wake or a resume keeps it. No answer (old bus, timeout, odd text): `--model opus `, never no flag: without
         one the session takes the default of ~/.claude/settings.json and may stop at a model-limit question.
-        `tier` routine or build goes to the bus as `--tier`. An old bus ignores the option and gives opus, as before."""
+        `tier` routine or build goes to the bus as `--tier`. An old bus ignores the option and gives opus, as before.
+        `effort`: the level asked for the task. With `--with-effort` the bus adds and records that level, or the
+        default of the tier. A bus that names none (older, or no answer): want_effort adds it here."""
+        want = want_effort(effort, tier)
         cmd = [self.bus_bin(), "start-flag", "--session", sid, "--text=" + text]
         if tier in TIERS:
             cmd += ["--tier", tier]
+        cmd += ["--with-effort"] + (["--effort", effort] if effort in EFFORTS else [])
         try:
             rc, out = self.sh(cmd, BUS_START_TIMEOUT)
         except Exception:  # noqa: BLE001 - the launch must not fail on the bus
-            return START_FALLBACK
-        return parse_model_flag(rc, out, START_FALLBACK)
+            rc, out = None, ""
+        return parse_model_flag(rc, out, START_FALLBACK, want)
 
     def resume_model_flag(self, session_id: str) -> str:
         """The --model flag of a resumed session: what `agent-bus resume-flag` answers (the model the bus saved for
         the session; it applies env AGENT_TASK_MODEL itself). Anything else (old bus, timeout, odd text): no flag,
-        so the native resume keeps the model the session was saved on."""
+        so the native resume keeps the model the session was saved on. The answer also has the effort of the session.
+        When it names none: only the level asked for its task, never the tier default (the session may have changed)."""
         try:
-            rc, out = self.sh([self.bus_bin(), "resume-flag", session_id], BUS_QUICK_TIMEOUT)
+            rc, out = self.sh([self.bus_bin(), "resume-flag", session_id, "--with-effort"], BUS_QUICK_TIMEOUT)
         except Exception:  # noqa: BLE001
-            return ""
-        return parse_model_flag(rc, out, "")
+            rc, out = None, ""
+        t = self.conn.execute("SELECT effort FROM tasks WHERE session_id=? AND kind='task' "
+                              "ORDER BY created_at DESC LIMIT 1", (session_id,)).fetchone()
+        return parse_model_flag(rc, out, "", want_effort(t["effort"], None) if t else "")
 
     def resume_session(self, session_id: str) -> bool:
         """Start `claude --resume <id>` in tmux `task-<first 8>`. Do nothing when that session lives.
@@ -2147,7 +2163,8 @@ class Tasks:
         # overflow: the server could not start it (slots full or low memory), so the laptop may take it even when
         # where_hint is server (coordination slice 6). Not a task that has to run on the server (`fixed`).
         # `cwd`: the folder of the new session, as ~/<name> (each machine has its own home).
-        return [dict(public_triage(t), tier=t.get("tier"), where_hint=t.get("where_hint") or DEFAULT_WHERE,
+        return [dict(public_triage(t), tier=t.get("tier"), effort=t.get("effort"),
+                     where_hint=t.get("where_hint") or DEFAULT_WHERE,
                      overflow=bool(t.get("queue_notified")) and not self.fixed(t), area=self.area_or_default(t),
                      auto_placed=bool(t.get("auto_placed")), place_by=t.get("place_by"), place_why=t.get("place_why"),
                      requester=t.get("requester"),  # server-tasks tells this session when its step cannot start
@@ -2596,7 +2613,7 @@ def validate_plan(raw: Any, n: int) -> Dict[str, Any]:
 
 def public_task(t: Dict[str, Any]) -> Dict[str, Any]:
     keys = ("id", "title", "status", "host", "tmux", "session_id", "thread_ts", "channel",
-            "created_at", "started_at", "finished_at", "tier", "place_by", "place_why")
+            "created_at", "started_at", "finished_at", "tier", "effort", "place_by", "place_why")
     d = {k: t.get(k) for k in keys}
     d["activity_at"] = t.get("updated_at")
     return d

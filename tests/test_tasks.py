@@ -963,7 +963,7 @@ def test_launch_asks_the_bus_for_the_model(tk, sh):
     assert "--model fable " in sh.of("new-session")[0][-1]
     calls = sh.of("start-flag")
     assert len(calls) == 1
-    assert calls[0][2:] == ["--session", sid, "--text=" + row["text"]]
+    assert calls[0][2:] == ["--session", sid, "--text=" + row["text"], "--with-effort"]
     assert sh.of("register") == []
 
 
@@ -1001,6 +1001,15 @@ def test_launch_survives_a_bus_exception(tk, sh):
     ((None, "", "X"), "X"),
     ((0, "junk", "X"), "X"),
     ((0, "--model opus[1m]\n", "X"), "--model 'opus[1m]' "),
+    ((0, "--model opus --effort xhigh\n", "X"), "--model opus --effort xhigh "),
+    ((0, "--effort low\n", "X"), "--effort low "),
+    ((0, "--model opus --effort huge\n", "X"), "X"),
+    ((0, "--model opus--effort low\n", "X"), "X"),
+    ((0, "--effort low; reboot\n", "X"), "X"),
+    ((0, "--model opus --effort low\n", "X", "max"), "--model opus --effort low "),
+    ((0, "--model opus\n", "X", "max"), "--model opus --effort max "),
+    ((0, "\n", "X", "max"), "--effort max "),
+    ((None, "", "--model opus ", "high"), "--model opus --effort high "),
 ])
 def test_parse_model_flag(args, want):
     from polar.tasks import parse_model_flag

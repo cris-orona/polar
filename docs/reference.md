@@ -262,7 +262,7 @@ Polar only does not see DMs.
   takes the area of that session. `polar resume` and a handoff from a server session use the area of the Polar task
   that started the session (`work` when Polar did not start it). Every task that no triage answer reaches starts in
   `work`: the triage timeout, `POLAR_TRIAGE=0`, an «Abrir agente» card, a card with no session when triage is off.
-  A failed route keeps the area of the match. A resumed session keeps its saved model: Polar asks `agent-bus resume-flag <session>` and passes that `--model` (no flag when the bus cannot answer). A new task asks `agent-bus start-flag --session <id> --text=<text>` for its model: the bus holds the rule (`AGENT_TASK_MODEL`, Fable for hard tasks, opus at the weekly Fable limit) and records the choice; with no answer from the bus the task starts on `--model opus`. To add an area, add one row to `tasks.AREAS` and one choice to the CLI.
+  A failed route keeps the area of the match. A resumed session keeps its saved model: Polar asks `agent-bus resume-flag <session>` and passes that `--model` (no flag when the bus cannot answer). A new task asks `agent-bus start-flag --session <id> --text=<text>` for its model: the bus holds the rule (`AGENT_TASK_MODEL`, Fable for hard tasks, opus at the weekly Fable limit) and records the choice; with no answer from the bus the task starts on `--model opus`. Both calls pass `--with-effort`, and the answer is `--model M --effort E` (each part optional): the level asked with `task-open --effort` or the default of the tier (build = high, routine = medium) for a new task, and the level the session last ran at for a resume. When the answer has no effort (an older bus, or no answer), Polar adds the level itself: for a new task the asked one or the tier default, for a resume only the asked one. To add an area, add one row to `tasks.AREAS` and one choice to the CLI.
 - Status follows the bus: `follow_bus` (tick step, at most once each 60 s, one `agent-bus sessions --json --days 30`
   call) follows each session to its newest handoff or wake successor. Bus `closed` sets `done`; a `running` task
   whose session is `parked` sets `parked`; a `parked` task whose successor is live on the server in a `task-*` tmux
@@ -325,6 +325,7 @@ bin/polar claim <id> --host laptop --tab <label> --session <sid> [--pane <p>]  #
 bin/polar unclaim <id> --session <sid> --why "…"  # the laptop gives it back; exit 1 when that session does not hold it
 bin/polar task-done <id>                      # the laptop tab closed
 bin/polar task-open --title T --text-file F [--where server|laptop] [--tier routine|build] [--area work|personal]
+                    [--effort low|medium|high|xhigh|max]
                                               # the leader session opens a task (see below)
 bin/polar steers                              # undelivered laptop steering (JSON list)
 bin/polar triage --json                       # tasks that wait for a match (id, text, thread_ts)
@@ -352,6 +353,8 @@ Sessions call it with `ssh <server> <polar>/bin/polar …`.
   where it runs (a parked task that runs again is not counted, nor one whose result the bus has, `delivered_at`,
   though its session is open). It is a constant in `polar/tasks.py`, not an environment value. A laptop task that the laptop did not take starts on the server only when the server has a free
   place of its 8.
+- `--effort` is the reasoning effort of the session. Not given: build = high, routine = medium, no tier = the setting
+  of the machine (no flag).
 - With `--where laptop` the laptop claims first, the server after the grace. With no `--where` Polar chooses (see
   Placement above); with no machine free it refuses (exit 2). It prints `id`, `where`, `status`, `place_by` and
   `place_why`.
