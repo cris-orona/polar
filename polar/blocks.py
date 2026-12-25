@@ -493,10 +493,11 @@ def continue_label(opt: Dict[str, Any]) -> str:
 
 
 def can_continue(req: Dict[str, Any]) -> bool:
-    """«Sí, y sigue» is offered on a decision card, never on a prod-op step. It is bound to the option that
-    `continue_option` picks."""
+    """«Sí, y sigue» is offered on a decision card, never on a prod-op step or a private card (no session goes on).
+    It is bound to the option that `continue_option` picks."""
+    who = req.get("requester") or ""
     return (req.get("kind") == "decision" and bool(req.get("options"))
-            and not (req.get("requester") or "").startswith("prod-op"))
+            and not who.startswith("prod-op") and who not in db.PRIVATE_REQUESTERS)
 
 
 def request_blocks(req: Dict[str, Any], hint: Optional[str] = None) -> List[Dict[str, Any]]:

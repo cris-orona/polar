@@ -33,7 +33,9 @@ def corrections(conn: Any, days: int = 7) -> List[Dict[str, Any]]:
         "WHERE decided_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?) "
         "AND json_extract(result_json, '$.instructions') IS NOT NULL "
         "AND COALESCE(json_extract(result_json, '$.via'), '') != 'next' "
-        "ORDER BY decided_at", ("-%d days" % days,)).fetchall()
+        "AND COALESCE(requester, '') NOT IN (" + ",".join("?" * len(db.PRIVATE_REQUESTERS)) + ") "
+        "ORDER BY decided_at",
+        ("-%d days" % days, *db.PRIVATE_REQUESTERS)).fetchall()
     out = []
     for r in rows:
         res = json.loads(r[4] or "{}")

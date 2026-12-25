@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- Personal Gmail (read-only): a card only when a person waits or a date is about to pass. Every 30 min; outside
+     08:00-21:00 (America/Mexico_City) the command exits at once. It must run in the GUI session (gui/<uid>):
+     its `claude -p` call needs the unlocked login keychain. Load it with `polar mail personal install`.
+     Optional: add POLAR_PERSONAL_DOMAINS (your domains that forward to this Gmail) to EnvironmentVariables. -->
+<dict>
+  <key>Label</key><string>com.example.polar-personal-mail</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/polar/.venv/bin/python3</string>
+    <string>-m</string>
+    <string>polar</string>
+    <string>mail</string>
+    <string>personal</string>
+    <string>check</string>
+  </array>
+  <key>WorkingDirectory</key><string>__HOME__/polar</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>POLAR_DATA_DIR</key><string>__HOME__/polar/data</string>
+    <key>PATH</key><string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StartInterval</key><integer>1800</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>__HOME__/polar/data/personal-mail.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/polar/data/personal-mail.log</string>
+</dict>
+</plist>

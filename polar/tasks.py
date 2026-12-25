@@ -138,7 +138,7 @@ SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 
 # Scripts that read the owner's text on their own cards with «polar status»: it starts no task. They are not
 # sessions, so has_session() stays False for them and nothing tries to deliver to them.
-SELF_READERS = ("memory-notice",)
+SELF_READERS = ("memory-notice",) + db.PRIVATE_REQUESTERS
 
 
 def has_session(who: Optional[str]) -> bool:

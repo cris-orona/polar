@@ -95,6 +95,7 @@ Polar also has these optional features. They are all in the code today. Read `do
 - File handling: files in the owner's DMs are downloaded for the session.
 - Web-first delivery and reminders: a local HTTP API records decisions from a web page. Polar can send reminder DMs instead of card DMs.
 - Gmail: `polar mail ...` and the `email` card.
+- Personal Gmail, read-only: `polar mail personal ...` gives a card only when a person waits for an answer or a date is about to pass (`docs/reference.md`).
 
 ## Web UI
 

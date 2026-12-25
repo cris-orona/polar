@@ -390,6 +390,48 @@ Descartar and Pedir cambios. Text is Markdown; Polar sends plain text plus simpl
 The laptop `polar` wrapper reads `--text-file` only for `ask`. For `mail draft` use
 `polar mail draft --thread T --text-file /dev/stdin < file`. `polar mail auth` reads the pasted URL from stdin.
 
+## Personal Gmail (read-only)
+
+The owner's personal mailbox gives a card only when a person waits for their answer or a date is about to pass. No
+digest; a quiet day gives no card. It is apart from the work mailbox: scope `gmail.readonly` only, files
+`google-client-personal.json`, `google-token-personal.json` (0600) and `personal-mail-state.json` in `POLAR_DATA_DIR`,
+and it never uses the work token. Authorization is done outside this command. Times are Mexico City.
+
+```sh
+polar mail personal status            # connected or not, last check
+polar mail personal check [--dry-run] # one run; --dry-run writes no card and no state, and prints counts only
+                                      # (--show-titles adds the titles)
+polar mail personal install           # on the Polar host: write the LaunchAgent and load it (run again any time)
+polar mail personal uninstall
+```
+
+To start the job: deploy this code, authorize the mailbox, try `check --dry-run`, then in a session of the host's
+desktop user run `bin/polar mail personal install` in `~/polar`.
+
+- **Who can wait**: code decides. The sender is proven (Google's check), wrote to the owner («To»), is not automated,
+  the owner knows the address (wrote in the thread or to it before) and the mail is 4 hours old.
+- **Dates**: any proven sender, also a no-reply invitation. The card comes 3 days before.
+- One `claude -p` call a run (no tools, `sonnet`, login of the user), at most 10 threads; its answer only says
+  `waits`, `due` and `what`. Mail text is data. A message with 2 bad verdicts is set aside.
+- Cards: at most 3 new ones a day, the most urgent first, and 3 more only for a date of today or tomorrow; the rest
+  waits. One open card per thread. A message with an «espera tu respuesta» card gets one «Vence» card when its date
+  comes near, unless the owner closed it. «Recuérdame mañana» sends it again after 09:00. An answer in Gmail
+  withdraws the open card. At the first run, mail older than 3 days makes no «espera tu respuesta» card.
+- Quota: Gmail calls are spaced and retried on a rate limit; a run reads at most 40 threads and the rest waits.
+- A dead token, or 3 failed runs in a row, gives one card for that outage; a good run withdraws it. `status` shows
+  `token` (ok, dead, missing), the last good run and the last error.
+- The cards are for the owner only: requester `personal-mail` is in `db.PRIVATE_REQUESTERS`, so `polar list` (and with
+  it `polar-notify`, the bus and the router) and the revise digest leave them out, and text written on them starts no
+  task.
+- Job: `deploy/com.example.polar-personal-mail.plist` (every 30 min, 08:00–21:00). `install.sh` does not load it (use
+  `install` above). It exits 1 on a failed read or after 3 failed runs in a row, 2 when the token is dead or missing.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `POLAR_PERSONAL_DOMAINS` | empty | Own domains that forward to this Gmail, separated by spaces: mail to them counts as sent to the owner. Set it in the LaunchAgent, then `install` again. |
+| `POLAR_PERSONAL_CLAUDE` | `claude` on `PATH`, else `~/.local/bin/claude` | The `claude` binary. |
+| `POLAR_PERSONAL_MODEL` | `sonnet` | The model of the one call. |
+
 ## Status message and lost steers
 
 - Each owner task has one status message (`tasks.status_ts`, `status_text`). Recibido, route, queue, start, pause and

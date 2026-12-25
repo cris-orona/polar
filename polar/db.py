@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 KINDS = ("reply", "decision", "questions", "email", "report")
+# Requesters whose cards are for the owner only: `polar list` (read by polar-notify, the bus and sessions) and the
+# revise digest leave them out.
+PRIVATE_REQUESTERS = ("personal-mail",)
 REPLY_KINDS = ("reply", "email")  # cards with text that the owner can send or edit
 OPEN_STATUSES = ("pending", "shown")
 FINAL_STATUSES = ("sent", "chosen", "discarded", "expired", "failed", "answered", "skipped",
@@ -937,6 +940,8 @@ def find_similar_cards(conn: Any, title: str, requester: str = "", replaces: Opt
     for r in rows:
         if replaces and _first_word(r["requester"]) == me:
             continue
+        if (r["requester"] or "") in PRIVATE_REQUESTERS:
+            continue  # the refusal of a session prints the title: a private card never shows there
         try:  # a broken row is left out by itself: the others are still compared
             if not r["title"].startswith(SKIPPED_TITLES) and similar_titles(title, r["title"]):
                 out.append(_row(r))

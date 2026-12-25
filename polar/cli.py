@@ -216,6 +216,14 @@ def build_parser() -> argparse.ArgumentParser:
     mt.add_argument("thread_id")
     mi = ml_sub.add_parser("inbox", help="new mail a person wrote to the owner (JSON lines, same fields as inbox)")
     mi.add_argument("--since", type=float, required=True, help="epoch seconds")
+    mp = ml_sub.add_parser("personal", help="the owner's personal Gmail, read-only: cards for what waits or expires")
+    mp_sub = mp.add_subparsers(dest="personal_cmd", required=True)
+    mp_sub.add_parser("status", help="connected or not, last check")
+    mc = mp_sub.add_parser("check", help="one run (does nothing outside 08:00-21:00)")
+    mc.add_argument("--dry-run", action="store_true", help="write no card and no state; any hour; counts only")
+    mc.add_argument("--show-titles", action="store_true", help="with --dry-run: also the titles of the cards")
+    mp_sub.add_parser("install", help="load the launchd job on this host")
+    mp_sub.add_parser("uninstall", help="remove the launchd job")
     md = ml_sub.add_parser("draft", help="create a Gmail draft reply; prints the draft id")
     md.add_argument("--thread", required=True)
     md.add_argument("--cc", default="")
@@ -487,7 +495,33 @@ def cmd_cal(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_personal_mail(args: argparse.Namespace) -> int:
+    from polar import personal_mail
+    if args.personal_cmd == "status":
+        _out(personal_mail.status())
+        return 0
+    if args.personal_cmd in ("install", "uninstall"):
+        try:
+            _out({args.personal_cmd + "ed": getattr(personal_mail, args.personal_cmd)()})
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+    now = datetime.now(timezone.utc)
+    if not args.dry_run and not personal_mail.in_hours(now):
+        return 0
+    out = personal_mail.check(personal_mail.service, db.connect(), now, dry_run=args.dry_run,
+                              show_titles=args.dry_run and args.show_titles)
+    _out(out)
+    if out.get("error") == "token":
+        print(personal_mail.NOT_CONNECTED, file=sys.stderr)
+        return 2
+    return 1 if out.get("error") or out.get("failed_runs", 0) >= personal_mail.FAIL_LIMIT else 0
+
+
 def cmd_mail(args: argparse.Namespace) -> int:
+    if args.mail_cmd == "personal":  # before the work mailbox: it never touches that token
+        return cmd_personal_mail(args)
     from polar import gmail
     if args.mail_cmd == "auth":
         flow, url = gmail.auth_url()
@@ -894,7 +928,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0 if ok else 1
         if args.cmd == "list":
             for req in db.list_requests(db.connect(), args.status, args.since):
-                _out(_public(req))
+                # Sessions, the bus and the router read this list: private cards are not in it.
+                if (req.get("requester") or "") not in db.PRIVATE_REQUESTERS:
+                    _out(_public(req))
             return 0
         if args.cmd == "inbox":
             from polar.inbox import run
