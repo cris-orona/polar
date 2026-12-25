@@ -182,7 +182,9 @@ def test_environment_does_not_loosen_the_gate(bus, run, monkeypatch):
     for _ in range(8):
         assert run()[0] == 0
     assert run()[0] == 2 and len(rows()) == 8
-    assert all(argv[1:] == ["lane", "who", "leader", "--json"] for argv, _ in bus.calls)
+    asked = [argv[1:] for argv, _ in bus.calls]
+    assert asked.count(["lane", "who", "leader", "--json"]) == 9
+    assert all(a[0] in ("lane", "deliveries") for a in asked)  # deliveries: a full limit looks for a result
 
 
 def test_open_limit_counts_queued_and_running(bus, run):
@@ -341,7 +343,8 @@ def test_the_limits_are_read_inside_a_write_lock(bus):
     conn.execute = lambda sql, args=(): (seen.append(sql), real(sql, args))[1]
     assert Tasks(conn, None, "").create_leader_task("Tarifas", "Revisa", SID)
     sql = [s.strip() for s in seen]
-    count = min(i for i, s in enumerate(sql) if s.startswith("SELECT COUNT(*) AS n FROM tasks"))
+    # an earlier count only decides if Polar looks for results: the last one decides the limit
+    count = max(i for i, s in enumerate(sql) if s.startswith("SELECT COUNT(*) AS n FROM tasks"))
     insert = max(i for i, s in enumerate(sql) if s.startswith("INSERT INTO tasks"))
     assert sql.index("BEGIN IMMEDIATE") < count < insert < sql.index("COMMIT")
 
@@ -387,3 +390,54 @@ def test_a_start_that_cannot_write_its_files_fails_and_tells_the_leader(bus, lau
     assert launcher.get(tid)["status"] == "failed"  # not «running» with no session
     [argv] = bus.delivers()
     assert argv[2] == SID and "no pude preparar la sesión" in argv[-1]
+
+
+# -- a task that sent its result holds no place ---------------------------------
+
+def bus_with(bus, *found, rc=0):
+    """The fake bus: `lane who` answers as before, `deliveries` gives `found`."""
+    def sh(argv, timeout=15):
+        bus.calls.append((argv, timeout))
+        return (rc, json.dumps(list(found))) if argv[1] == "deliveries" else bus.answer
+    return sh
+
+
+def sent(ref, to=SID, **kw):
+    return dict({"ref": ref, "session_id": to, "created_at": "2026-12-25T06:00:00Z", "outcome": None}, **kw)
+
+
+def full(**extra):
+    seed(8, "running", where_hint="server", session_id=OTHER, **extra)
+
+
+def test_a_result_frees_the_place_and_leaves_the_task_running(bus, run, monkeypatch):
+    full()
+    before = rows()[0]
+    monkeypatch.setattr(tasks, "default_sh", bus_with(bus, sent("task:seed-running-0-0")))
+    assert run()[0] == 0  # the ninth: one of the eight delivered
+    first = rows()[0]
+    assert first["status"] == "running" and first["delivered_at"] == "2026-12-25T06:00:00Z"
+    assert first["updated_at"] == before["updated_at"]
+    assert run()[0] == 2  # only that place was free
+
+
+@pytest.mark.parametrize("found,rc", [
+    ([sent("task:seed-running-0-0", to=OTHER)], 0),             # a message to the task, not its result
+    ([sent("task:seed-running-0-0", outcome="cancelled")], 0),
+    ([sent("task-failed:seed-running-0-0"), sent("task:seed-running-0-0-extra"), sent(None), "odd"], 0),
+    ([sent("task:seed-running-0-0")], 1),                       # the bus failed
+])
+def test_other_messages_free_nothing(bus, run, monkeypatch, found, rc):
+    full()
+    monkeypatch.setattr(tasks, "default_sh", bus_with(bus, *found, rc=rc))
+    assert run()[0] == 2 and not any(r["delivered_at"] for r in rows())
+
+
+def test_leader_results_asks_the_bus_at_most_once_a_minute_and_only_with_open_tasks(bus):
+    tk = Tasks(db.connect(), None, "", sh=bus_with(bus))
+    tk.leader_results(force=True)
+    assert not bus.calls  # no open task
+    full()
+    tk.leader_results(force=True)
+    tk.leader_results()
+    assert len(bus.calls) == 1

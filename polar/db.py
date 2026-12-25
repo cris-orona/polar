@@ -140,6 +140,7 @@ TASK_NEW_COLUMNS = {
     "status_text": "TEXT",  # what that message says now
     "tier": "TEXT",  # routine or build (tasks.TIERS), set by the router in triage; NULL = as before (opus)
     "area": "TEXT NOT NULL DEFAULT 'work'",  # the folder of a new session (tasks.AREAS)
+    "delivered_at": "TEXT",  # a task of the leader: when the bus got its result. It holds no place of the leader then
 }
 
 

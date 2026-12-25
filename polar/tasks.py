@@ -168,6 +168,7 @@ def reads_own_cards(req: Optional[Dict[str, Any]]) -> bool:
     return bool(req) and not req.get("agent_where") and (req.get("requester") or "").split()[:1] in (
         [name] for name in SELF_READERS)
 OWNER_DM = os.environ.get("POLAR_OWNER_DM") or "D0000000000"  # the owner's DM channel with the bot
+LEADER_RESULT_ROWS = 1000   # how many of the newest bus messages leader_results reads
 FOLLOW_BUS_EVERY = 60        # seconds between two runs of follow_bus (one bus call each)
 FOLLOW_BUS_EDITS_MAX = 10    # Slack edits that one follow_bus run may make; the rest waits for the next run
 FOLLOW_BUS_DAYS = 30         # how far back the bus sessions call looks
@@ -379,6 +380,7 @@ class Tasks:
         self.fetch = fetch  # None: files.download (Slack, bot token then user token)
         self.sleep = sleep
         self._coord_checked = time.time()  # first look after COORD_CHECK_EVERY: coord-tick beats again after a reboot
+        self._results_at: Optional[float] = None  # monotonic time of the last leader_results run
         self._follow_at: Optional[float] = None  # monotonic time of the last follow_bus run; None: not run yet
         self._coord_alert_at: Optional[float] = None  # when the last alarm went; None: no alarm open
         self.intake: Callable[[Dict[str, Any]], Any] = self.on_message  # Polar sets its own entry here
@@ -844,12 +846,41 @@ class Tasks:
     def leader_open(self, machine: str) -> int:
         """How many tasks of the leader wait or run on `machine` (server or laptop). A running task counts where it
         runs (`host`), a queued one where it goes (`where_hint`): the two can differ after an overflow or a grace.
-        «parked» stays for ever and uses no slot."""
+        «parked» stays for ever and uses no slot, and neither does a task that sent its result (leader_results):
+        its session may stay open or do more, and the total limit of sessions and the memory limit still count it."""
         return self.conn.execute(
-            "SELECT COUNT(*) AS n FROM tasks WHERE kind='task' AND msg_ts LIKE ? AND"
+            "SELECT COUNT(*) AS n FROM tasks WHERE kind='task' AND msg_ts LIKE ? AND delivered_at IS NULL AND"
             " CASE status WHEN 'running' THEN CASE host WHEN 'laptop' THEN 'laptop' ELSE 'server' END"
             " WHEN 'queued' THEN CASE where_hint WHEN 'server' THEN 'server' ELSE 'laptop' END END = ?",
             (LEADER_MARK + "%", machine)).fetchone()["n"]
+
+    def leader_results(self, force: bool = False) -> int:
+        """Mark the open tasks of the leader whose result the bus has: a message with ref `task:<mark>` that is not
+        for the task's own session. Sent is enough (queued too): the session did its part. It never closes a
+        session. At most one bus call each FOLLOW_BUS_EVERY (`force` skips the gate) and none when no task is open.
+        A bus failure changes nothing. Returns how many it marked."""
+        now = time.monotonic()
+        if not force and self._results_at is not None and now - self._results_at < FOLLOW_BUS_EVERY:
+            return 0
+        self._results_at = now
+        todo = {"task:" + t["msg_ts"][len(LEADER_MARK):]: t for t in self.rows("task", "queued", "running")
+                if str(t.get("msg_ts") or "").startswith(LEADER_MARK) and not t.get("delivered_at")}
+        if not todo:
+            return 0
+        rc, out = self.sh([self.bus_bin(), "deliveries", "--json", "--max", str(LEADER_RESULT_ROWS)], BUS_QUICK_TIMEOUT)
+        try:
+            rows = json.loads(out) if rc == 0 else []
+        except ValueError:
+            rows = []
+        n = 0
+        for r in rows if isinstance(rows, list) else []:
+            t = todo.get(str(r.get("ref") or "")) if isinstance(r, dict) else None
+            if not t or r.get("session_id") == t.get("session_id") or str(r.get("outcome") or "").startswith("cancel"):
+                continue
+            # not `update`: updated_at says when the task last moved, and follow_bus waits after a move
+            n += self.conn.execute("UPDATE tasks SET delivered_at=? WHERE id=? AND delivered_at IS NULL",
+                                   (r.get("created_at") or db.now_iso(), t["id"])).rowcount
+        return n
 
     def create_leader_task(self, title: str, text: str, caller: str, requester: str = "", where: str = "server",
                            tier: Optional[str] = None, area: Optional[str] = None) -> Optional[str]:
@@ -875,6 +906,8 @@ class Tasks:
                 "líder esté estacionado o cerrado); otro código = dilo en tu informe. Luego termina con tu polar "
                 "report de siempre.]\n\n%s"
                 % (sid[:8], sid, mark, " --place " + shlex.quote(back) if back else "", text.strip()))
+        if self.leader_open(where) >= LEADER_OPEN_MAX:
+            self.leader_results(force=True)  # a result of this minute frees its place now
         self.conn.execute("BEGIN IMMEDIATE")  # two calls at once must not both pass the limit
         try:
             opened = self.leader_open(where)
@@ -1595,7 +1628,7 @@ class Tasks:
 
     # -- the loop ----------------------------------------------------------
     def tick(self) -> None:
-        for step in (self.catch_up_due, self.reap, self.follow_bus, self.process_triage, self.expire_triage, self.process_plans, self.expire_plans, self.launch_queued, self.deliver_steers, self.sweep_steers, self.notify_steers, self.notify_claims,
+        for step in (self.catch_up_due, self.reap, self.follow_bus, self.leader_results, self.process_triage, self.expire_triage, self.process_plans, self.expire_plans, self.launch_queued, self.deliver_steers, self.sweep_steers, self.notify_steers, self.notify_claims,
                      self.refresh_final, self.notify_outcomes, self.watch_coord):
             try:
                 step()
