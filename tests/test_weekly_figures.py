@@ -113,6 +113,13 @@ def test_lost_text_and_not_lost_text(conn):
     assert fig(conn)["lost"] == 2
 
 
+def test_revise_on_a_self_reading_script_card_is_not_lost(conn):
+    card(conn, "decision", "revise", {"instructions": "deja la primera"}, requester="memory-notice")
+    assert fig(conn)["lost"] == 0
+    card(conn, "decision", "revise", {"instructions": "deja la primera"}, requester="disk-cleanup")
+    assert fig(conn)["lost"] == 1
+
+
 def test_week_boundary_is_mexico_midnight(conn):
     card(conn, "decision", created="2026-11-23T05:59:59Z")      # Sunday 23:59:59 in Mexico City: the week before
     card(conn, "decision", created="2026-11-23T06:00:00Z")      # Monday 00:00:00: this week

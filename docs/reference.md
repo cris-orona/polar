@@ -243,6 +243,8 @@ Polar only does not see DMs.
   thread: triage finds the session that owns the subject or opens a new one. On an «Abrir agente» card the text
   starts the agent with the brief and the owner's instruction (no triage). `tasks.has_session` holds the rule;
   it is the same rule as in `polar-notify` (a session id, or the release desk, which reads its own cards).
+  A script in `tasks.SELF_READERS` (`memory-notice`) reads its own cards with `polar status`: the owner's text
+  starts no task.
 - `→ 3 text` or `-> 3 text` steers laptop Herdr tab 3. The laptop relay delivers it (`polar steer-done <id>`).
 - Triage: a new task first has status `triage` (Polar does not launch it). The laptop router answers with
   `polar triage-set`. `--none` or low confidence: `queued` (new session). High or medium: status `routed` at once, with no question to the owner. The thread

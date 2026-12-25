@@ -136,6 +136,11 @@ def is_status_question(text: str) -> bool:
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
+# Scripts that read the owner's text on their own cards with «polar status»: it starts no task. They are not
+# sessions, so has_session() stays False for them and nothing tries to deliver to them.
+SELF_READERS = ("memory-notice",)
+
+
 def has_session(who: Optional[str]) -> bool:
     """True when something reads the answer of a card with this requester. It is the rule of polar-notify:
     «<session id> <pane>» or «prod-op <op> <session id> …» names a Claude session, and the release desk reads its
@@ -156,6 +161,12 @@ def card_has_reader(req: Optional[Dict[str, Any]]) -> bool:
     """True when a session reads the owner's text on this card. An «Abrir agente» card never has a reader: the
     router run that made it ended when it sent the card, even when Polar wrote that run's session id on it."""
     return bool(req) and not req.get("agent_where") and has_session(req.get("requester"))
+
+
+def reads_own_cards(req: Optional[Dict[str, Any]]) -> bool:
+    """True when the script that made the card reads the owner's text itself. An «Abrir agente» card never does."""
+    return bool(req) and not req.get("agent_where") and (req.get("requester") or "").split()[:1] in (
+        [name] for name in SELF_READERS)
 OWNER_DM = os.environ.get("POLAR_OWNER_DM") or "D0000000000"  # the owner's DM channel with the bot
 FOLLOW_BUS_EVERY = 60        # seconds between two runs of follow_bus (one bus call each)
 FOLLOW_BUS_EDITS_MAX = 10    # Slack edits that one follow_bus run may make; the rest waits for the next run
@@ -1241,8 +1252,8 @@ class Tasks:
         req = self.conn.execute("SELECT * FROM requests WHERE dm_ts=?", (thread,)).fetchone()
         who = (req["requester"] if req else "") or ""
         if not card_has_reader(dict(req) if req else None):
-            if not req:
-                return  # not a card thread
+            if not req or reads_own_cards(dict(req)):
+                return  # not a card thread, or the card's script reads it
             # No session would read it: the message starts a task (or the card's agent) in this thread.
             req = dict(req)
             if self.orphan_card(req, text, msg_ts=ts) and self.notices_on():

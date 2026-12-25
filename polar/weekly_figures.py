@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from polar import db
-from polar.tasks import has_session
+from polar.tasks import has_session, reads_own_cards
 
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 KINDS = ("decision", "reply", "questions", "report", "email")
@@ -106,7 +106,8 @@ def _rate(part: int, whole: int) -> Optional[float]:
 
 def _lost(conn: Any, row: Dict[str, Any], res: Dict[str, Any]) -> bool:
     """An owner revise on a card nobody reads, with no task that holds the text."""
-    if row["status"] != "revise" or "by" in res or not is_correction(res) or has_session(row["requester"]):
+    if row["status"] != "revise" or "by" in res or not is_correction(res) or has_session(row["requester"]) \
+            or reads_own_cards(row):
         return False
     decided = _parse(row["decided_at"])
     if decided is None:

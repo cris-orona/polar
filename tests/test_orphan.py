@@ -1,8 +1,8 @@
 """The owner's text on a card that names no session starts a task: it is never lost in the router inbox."""
 import pytest
 
-from polar import db
-from polar.tasks import has_session
+from polar import cli, db
+from polar.tasks import has_session, reads_own_cards
 from tests.conftest import OWNER
 
 SID = "0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab"
@@ -96,6 +96,49 @@ def test_revise_on_card_with_a_reader_starts_no_task(polar, conn, bot, who):
     revise(polar, rid, "cambia X")
     assert db.get(conn, rid)["status"] == "revise"
     assert polar.tasks.rows("task") == [] and said(bot, req) == []
+
+
+def test_note_with_no_option_on_memory_notice_card_starts_no_task(polar, conn, bot):
+    rid = card(conn, "memory-notice")
+    req = shown(polar, rid)
+    revise(polar, rid, "deja la primera y quita la otra")
+    got = db.get(conn, rid)
+    assert got["status"] == "revise" and got["result"]["instructions"] == "deja la primera y quita la otra"
+    assert cli._public(got)["instructions"] == "deja la primera y quita la otra"  # what «polar status» prints
+    assert polar.tasks.rows("task") == [] and said(bot, req) == []
+
+
+def test_thread_reply_on_memory_notice_card_starts_no_task_and_steers_nothing(polar, conn, bot):
+    rid = card(conn, "memory-notice")
+    req = shown(polar, rid)
+    polar.tasks.on_message(reply(req, "deja la primera y quita la otra", "9000.5"))
+    assert polar.tasks.rows("task") == [] and polar.tasks.rows("steer") == [] and said(bot, req) == []
+
+
+def test_note_on_another_script_card_still_starts_a_task(polar, conn, bot):
+    rid = card(conn, "disk-cleanup")
+    shown(polar, rid)
+    revise(polar, rid, "límpialo")
+    assert len(polar.tasks.rows("task")) == 1
+
+
+def test_option_with_note_on_memory_notice_card_keeps_the_note(polar, conn, bot):
+    rid = db.create_request(conn, "decision", "Memoria: 2 notas viejas", "", "memory-notice",
+                            options=[{"key": "quitar", "label": "Quitar"}, {"key": "no", "label": "No"}])
+    req = shown(polar, rid)
+    polar.on_choose(OWNER, rid, "quitar", respond={"respond_summary": "eligió 1) Quitar", "respond_note": "solo una"})
+    got = db.get(conn, rid)
+    assert got["status"] == "chosen" and got["result"]["option"] == "quitar"
+    assert cli._public(got)["respond_note"] == "solo una"
+    assert polar.tasks.rows("task") == [] and said(bot, req) == []
+
+
+def test_reads_own_cards_needs_the_exact_name_and_no_agent():
+    assert reads_own_cards({"requester": "memory-notice"})
+    for who in ("", None, "memory-notice-2", "disk-cleanup", "release-desk b-1"):
+        assert not reads_own_cards({"requester": who})
+    assert not reads_own_cards({"requester": "memory-notice", "agent_where": "server"})
+    assert not has_session("memory-notice")
 
 
 def test_revise_on_agent_card_starts_the_agent_with_the_text(polar, conn, bot):

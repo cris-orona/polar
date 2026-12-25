@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from polar import alarm, blocks, db, followups, recipient
-from polar.tasks import OK_SUBTYPES, OWNER_DM, Tasks, _epoch, card_has_reader
+from polar.tasks import OK_SUBTYPES, OWNER_DM, Tasks, _epoch, card_has_reader, reads_own_cards
 
 log = logging.getLogger("polar")
 
@@ -1074,9 +1074,9 @@ class Polar:
             self._stale(rid, src)
 
     def _orphan(self, rid: str, text: str) -> None:
-        """The owner asked for changes on a card that names no session: his text starts a task, so it is not lost."""
+        """The owner asked for changes on a card that nobody reads: his text starts a task, so it is not lost."""
         req = db.get(self.conn, rid)
-        if not req or card_has_reader(req):
+        if not req or card_has_reader(req) or reads_own_cards(req):
             return
         try:
             if self.tasks.orphan_card(req, text) and req.get("dm_ts") and self.tasks.notices_on():  # no dm_ts: orphan_card posted the notice
