@@ -105,6 +105,9 @@ OWNER_BUDGET = 8             # seconds in all for the thread-owner lookup (it ru
 BUS_START_TIMEOUT = 20      # seconds for agent-bus start-flag: it may check the weekly model limit
 BUS_QUICK_TIMEOUT = 10      # seconds for a bus read (owners, session, lineage): a failure falls back
 BUS_TIMEOUT = 120            # seconds for `agent-bus deliver` (it may resume a session)
+BUS_ANSWER_WAIT = 60         # seconds that a card answer waits for a bus that does not respond; then Polar types it
+BUS_ROW_WAIT = 300           # seconds that an answer for a resumed task (task-w<sid8>) waits for its bus row; then Polar types it
+BUS_ROWS = 500               # newest bus deliveries that are read to see if an answer went that way
 SENDING_STALE = 600          # a steer claimed this long ago and never finished: tell the owner
 NO_REPORT_TEXT = "✅ Terminó · sin informe todavía"
 ROUTER_HAS_IT = "↪️ La sesión no tiene una pantalla abierta. Se lo pasé al router para que la encuentre."
@@ -2480,8 +2483,33 @@ class Tasks:
         return cur.rowcount == 1
 
     # -- card outcomes for server sessions ----------------------------------
+    def bus_took(self, rows: List[Dict[str, Any]], resumed: bool) -> Callable[[Dict[str, Any]], Optional[bool]]:
+        """For each decided card: True, polar-notify hands its answer over through the bus; False, type it here; None,
+        wait. In its own tmux (task-<id>) Polar types at once when there is no bus row, and after BUS_ANSWER_WAIT when
+        the bus does not answer. In a resumed one the bus has the answer, so a missing row waits BUS_ROW_WAIT: it stays
+        missing when polar-notify left the answer to Polar just before the session parked."""
+        got = self.bus_json("deliveries", "--json", "--max", str(BUS_ROWS)) if rows else None
+        seen = [d for d in got if isinstance(d, dict)] if isinstance(got, list) else None
+        refs = [str(d.get("ref") or "") for d in seen or []]
+        oldest = min([_epoch(d.get("created_at") or "") for d in seen or []], default=0.0)
+        now = time.time()
+
+        def took(r: Dict[str, Any]) -> Optional[bool]:
+            ref = "polar:%s:%s" % (r["id"], r["status"])
+            if any(x == ref or x.startswith(ref + "#") for x in refs):
+                return True
+            decided = _epoch(r.get("decided_at") or r.get("updated_at") or "")
+            if not resumed:
+                return None if seen is None and now - decided < BUS_ANSWER_WAIT else False
+            if seen is None or now - decided < BUS_ROW_WAIT:
+                return None
+            return decided < oldest  # older than every row that was read: its row can be out of view, do not repeat it
+        return took
+
     def notify_outcomes(self) -> None:
-        """Type the owner's answer into the session that asked (requester «<sid> task-<id>»)."""
+        """Type the owner's answer into the session that asked (requester «<sid> task-<id>»), once: polar-notify gives an
+        answer to the bus when the session is parked, closed or handed off, and when it was resumed under another tmux
+        name (task-w<sid8>). It has no session to give it to when the card names none: that one is typed here."""
         for t in self.rows("task", "running"):
             if t["host"] == "laptop":
                 continue
@@ -2490,11 +2518,18 @@ class Tasks:
                 "SELECT * FROM requests WHERE requester LIKE ? AND status IN (%s)"
                 " AND id NOT IN (SELECT request_id FROM task_notes)" % qs,
                 ["%task-" + t["id"]] + list(FINAL)).fetchall()
-            for r in rows:
-                r = db._row(r)
-                if r["kind"] == "report" and r["status"] in ("chosen", "discarded", "expired"):
-                    # «Visto» or «Reanudar» on a report: nothing for the session to do
+            cards = [db._row(r) for r in rows]
+            resumed = t["tmux"] != "task-" + t["id"]
+            asks = [r for r in cards if not _nothing_to_do(r) and not (resumed and _names_session(r) and _bus_skips(r))]
+            took = self.bus_took([r for r in asks if _names_session(r)], resumed)
+            for r in cards:
+                if r not in asks:
                     self.conn.execute("INSERT OR IGNORE INTO task_notes VALUES (?)", (r["id"],))
+                    continue
+                has = _names_session(r) and took(r)
+                if has:
+                    self.conn.execute("INSERT OR IGNORE INTO task_notes VALUES (?)", (r["id"],))
+                if has is not False:
                     continue
                 if not self.type_into(t["tmux"], outcome_line(r)):
                     n = self._type_fails.get(r["id"], 0)
@@ -2506,6 +2541,31 @@ class Tasks:
                 self._type_fails.pop(r["id"], None)
                 self.conn.execute("INSERT OR IGNORE INTO task_notes VALUES (?)", (r["id"],))
                 self.update(t["id"])
+
+
+def _nothing_to_do(r: Dict[str, Any]) -> bool:
+    """«Visto» or «Reanudar» on a report: nothing for the session to do."""
+    return r["kind"] == "report" and r["status"] in ("chosen", "discarded", "expired")
+
+
+def _bus_skips(r: Dict[str, Any]) -> bool:
+    """polar-notify writes no bus row for these on purpose: a newer card replaced it, or it is a «Te espera» card that
+    ends with nothing to say (its quiet_waiting)."""
+    if r["status"] == "replaced":
+        return True
+    if not (r.get("title") or "").startswith("Te espera: "):
+        return False
+    res = r.get("result") or {}
+    said = (res.get("answers") or {}).get("respuesta") or {}
+    return r["status"] in ("discarded", "expired", "skipped") or (
+        r["status"] == "answered" and said.get("option") == "nada" and not (res.get("note") or "").strip())
+
+
+def _names_session(r: Dict[str, Any]) -> bool:
+    """The requester is a session: «<sid> <tmux>», or «prod-op <op id> <sid> <tmux>» (as polar-notify reads it)."""
+    parts = (r.get("requester") or "").split()
+    parts = parts[2:] if parts[:1] == ["prod-op"] else parts
+    return bool(parts and HANDOFF_SID.fullmatch(parts[0]))
 
 
 def with_note(text: str, note: str) -> str:

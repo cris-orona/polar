@@ -28,6 +28,7 @@ class Sh:
         self.free_gb = free_gb
         self.new_rc = 0
         self.send_rc = 0
+        self.took = []        # refs that the bus has as deliveries; None: no answer
 
     def __call__(self, argv, timeout=15):
         self.calls.append(argv)
@@ -45,6 +46,8 @@ class Sh:
             if "session_created" in argv[-1]:
                 return 0, "\n".join("%s %d" % (n, self.born.get(n, 1)) for n in self.live)
             return 0, "\n".join(self.live)
+        if sub == "deliveries":
+            return (1, "") if self.took is None else (0, json.dumps([{"ref": r} for r in self.took]))
         if sub == "new-session":
             if self.new_rc == 0:
                 self.live.append(argv[argv.index("-s") + 1])
@@ -947,6 +950,105 @@ def test_brief_extra_rules_and_server_name(monkeypatch):
     assert T._extra_rules() == ". Use Y."
 
 
+def _typed(sh, rid):
+    return len([c for c in sh.of("send-keys") if "-l" in c and rid in c[-1]])
+
+
+def _noted(conn, rid):
+    return conn.execute("SELECT 1 FROM task_notes WHERE request_id=?", (rid,)).fetchone() is not None
+
+
+def _requester(conn, rid, text):
+    conn.execute("UPDATE requests SET requester=? WHERE id=?", (text, rid))
+
+
+def test_answer_in_a_normal_task_comes_once(tk, sh, conn):
+    rid = _running_with_card(tk, conn, "chosen", {"option": "a"})
+    tk.notify_outcomes()
+    sh.took = ["polar:%s:chosen" % rid]
+    tk.notify_outcomes()
+    assert _typed(sh, rid) == 1
+
+
+@pytest.mark.parametrize("tail", ["", "#812"])
+def test_answer_that_the_bus_took_is_not_typed(tk, sh, conn, tail):
+    rid = _running_with_card(tk, conn, "chosen", {"option": "a"})
+    sh.took = ["polar:%s:chosen%s" % (rid, tail)]  # the session was parked when polar-notify looked
+    tk.notify_outcomes()
+    assert _typed(sh, rid) == 0 and _noted(conn, rid)
+
+
+def test_answer_of_another_kind_in_the_bus_does_not_count(tk, sh, conn):
+    rid = _running_with_card(tk, conn, "chosen", {"option": "a"})
+    sh.took = ["polar:%s:chosen2" % rid, "polar:%s:revise" % rid]
+    tk.notify_outcomes()
+    assert _typed(sh, rid) == 1
+
+
+@pytest.mark.parametrize("prod_op", [False, True])
+@pytest.mark.parametrize("bus", ["took", "not yet", "down"])
+def test_answer_in_a_resumed_task_goes_only_by_the_bus(tk, sh, conn, bus, prod_op):
+    rid = _running_with_card(tk, conn, "chosen", {"option": "a"})
+    t = tk.rows("task")[0]
+    if prod_op:
+        _requester(conn, rid, "prod-op op-1 aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa task-" + t["id"])
+    tk.update(t["id"], tmux="task-waaaaaaaa")
+    old = "2026-01-01T00:00:00Z"
+    conn.execute("UPDATE requests SET decided_at=? WHERE id=?", (db.now_iso() if bus == "not yet" else old, rid))
+    sh.took = {"took": ["polar:%s:chosen" % rid], "not yet": [], "down": None}[bus]
+    tk.notify_outcomes()
+    tk.notify_outcomes()
+    assert _typed(sh, rid) == 0
+    assert _noted(conn, rid) == (bus == "took")
+
+
+@pytest.mark.parametrize("title, status, typed", [
+    ("¿Sí?", "chosen", 1), ("¿Sí?", "replaced", 0), ("Te espera: algo", "discarded", 0),
+    ("Te espera: algo", "answered", 1)])
+def test_answer_in_a_resumed_task_with_no_bus_row_is_typed_once_later(tk, sh, conn, title, status, typed):
+    """polar-notify saw task-<id> alive and left the answer to Polar; the session parked before Polar typed it."""
+    rid = _running_with_card(tk, conn, "chosen", {"option": "a"})
+    tk.update(tk.rows("task")[0]["id"], tmux="task-waaaaaaaa")
+    conn.execute("UPDATE requests SET title=?, status=?, decided_at='2026-01-01T00:00:00Z' WHERE id=?",
+                 (title, status, rid))
+    sh.took = []
+    tk.notify_outcomes()
+    tk.notify_outcomes()
+    assert _typed(sh, rid) == typed and _noted(conn, rid)
+
+
+def test_answer_older_than_every_bus_row_is_not_repeated(tk, sh, conn, monkeypatch):
+    rid = _running_with_card(tk, conn, "chosen", {"option": "a"})
+    tk.update(tk.rows("task")[0]["id"], tmux="task-waaaaaaaa")
+    conn.execute("UPDATE requests SET decided_at='2026-01-01T00:00:00Z' WHERE id=?", (rid,))
+    monkeypatch.setattr(tk, "bus_json", lambda *a: [{"ref": "x", "created_at": "2026-01-02T00:00:00Z"}])
+    tk.notify_outcomes()
+    assert _typed(sh, rid) == 0 and _noted(conn, rid)
+
+
+@pytest.mark.parametrize("name", ["", "task-waaaaaaaa"])
+def test_answer_of_a_card_with_no_session_is_typed_once(tk, sh, conn, name):
+    rid = _running_with_card(tk, conn, "chosen", {"option": "a"})
+    t = tk.rows("task")[0]
+    _requester(conn, rid, "task-" + t["id"])
+    if name:
+        tk.update(t["id"], tmux=name)
+    sh.took = None
+    tk.notify_outcomes()
+    tk.notify_outcomes()
+    assert _typed(sh, rid) == 1
+
+
+def test_answer_waits_for_the_bus_then_is_typed(tk, sh, conn):
+    rid = _running_with_card(tk, conn, "chosen", {"option": "a"})
+    conn.execute("UPDATE requests SET decided_at=? WHERE id=?", (db.now_iso(), rid))
+    sh.took = None
+    tk.notify_outcomes()
+    assert _typed(sh, rid) == 0 and not _noted(conn, rid)
+    conn.execute("UPDATE requests SET decided_at='2026-01-01T00:00:00Z' WHERE id=?", (rid,))
+    tk.notify_outcomes()
+    tk.notify_outcomes()
+    assert _typed(sh, rid) == 1 and _noted(conn, rid)
 
 
 def _launch(tk, text):
